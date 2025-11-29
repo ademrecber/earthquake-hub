@@ -1,0 +1,23 @@
+{
+  "name": "earthquake-alert-functions",
+  "description": "Serverless functions for Earthquake Hub push notifications",
+  "scripts": {
+    "deploy": "firebase deploy --only functions",
+    "serve": "firebase emulators:start --only functions",
+    "lint": "eslint ."
+  },
+  "engines": {
+    "node": "22"
+  },
+  "dependencies": {
+    "axios": "^1.7.7",
+    "firebase-admin": "^12.6.0",
+    "firebase-functions": "^5.1.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "eslint": "^9.11.1",
+    "eslint-config-google": "^0.14.0"
+  }
+}
+

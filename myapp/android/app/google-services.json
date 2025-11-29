@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "641161329163",
+    "project_id": "earthquake-hub-26cda",
+    "storage_bucket": "earthquake-hub-26cda.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:641161329163:android:09dce73a7c5f11126c650e",
+        "android_client_info": {
+          "package_name": "com.earthquakehub.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBE9XqpxZ7CroGLfwqQ382-jm-aFVbIA84"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

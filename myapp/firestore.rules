@@ -1,0 +1,173 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper function: Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    // Helper function: Get user ID
+    function getUserId() {
+      return request.auth.uid;
+    }
+    
+    // Helper function: Check if user is group member
+    function isGroupMember(groupData) {
+      return getUserId() in groupData.memberIds || 
+             getUserId() == groupData.adminId;
+    }
+    
+    
+    // ==================== FAMILY GROUPS ====================
+    match /family_groups/{groupId} {
+      // List/Query: Allow authenticated users to query groups they are members of
+      // CRITICAL: Query will filter by memberIds array, but we need to allow the query first
+      // Firestore will filter results based on where clause in the query
+      allow list: if isAuthenticated();
+      
+      // Read: Users can read groups they are members of
+      allow get: if isAuthenticated() && (
+        // User is in memberIds array (check if array exists and contains user)
+        (resource.data.memberIds != null && getUserId() in resource.data.memberIds) ||
+        // Or user is the admin
+        resource.data.adminId == getUserId()
+      );
+      
+      // Create: Only authenticated users can create groups (premium check is done in app)
+      allow create: if isAuthenticated() && 
+        request.resource.data.adminId == getUserId() &&
+        request.resource.data.memberIds != null &&
+        getUserId() in request.resource.data.memberIds;
+      
+      // Update: Only group admin can update group settings, members can update their own data
+      allow update: if isAuthenticated() && (
+        // Admin can update everything
+        (resource.data.adminId == getUserId()) ||
+        // Members can update if they're in the group
+        (isGroupMember(resource.data) && 
+         getUserId() in request.resource.data.memberIds)
+      );
+      
+      // Delete: Only admin can delete
+      allow delete: if isAuthenticated() && resource.data.adminId == getUserId();
+      
+      // ==================== GROUP INVITE REQUESTS ====================
+      match /invite_requests/{requestId} {
+        // Read: Group admin can read all invites, user can read their own invites
+        allow read: if isAuthenticated() && (
+          get(/databases/$(database)/documents/family_groups/$(groupId)).data.adminId == getUserId() ||
+          resource.data.userId == getUserId()
+        );
+        
+        // Create: Any authenticated user can create invite request
+        allow create: if isAuthenticated() && 
+          request.resource.data.userId == getUserId();
+        
+        // Update: Only group admin can approve/reject
+        allow update: if isAuthenticated() && 
+          get(/databases/$(database)/documents/family_groups/$(groupId)).data.adminId == getUserId();
+        
+        // Delete: Admin or the user who created it
+        allow delete: if isAuthenticated() && (
+          get(/databases/$(database)/documents/family_groups/$(groupId)).data.adminId == getUserId() ||
+          resource.data.userId == getUserId()
+        );
+      }
+      
+      // ==================== SAFETY STATUS RECORDS ====================
+      match /safety_records/{statusId} {
+        // Read: Group members can read all status records
+        allow read: if isAuthenticated() && 
+          isGroupMember(get(/databases/$(database)/documents/family_groups/$(groupId)).data);
+        
+        // Create: Group members can create their own status
+        allow create: if isAuthenticated() && 
+          isGroupMember(get(/databases/$(database)/documents/family_groups/$(groupId)).data) &&
+          request.resource.data.memberId == getUserId();
+        
+        // Update: Only the member who created it can update
+        allow update: if isAuthenticated() && 
+          resource.data.memberId == getUserId();
+        
+        // Delete: Only the member who created it
+        allow delete: if isAuthenticated() && 
+          resource.data.memberId == getUserId();
+      }
+      
+      // ==================== QR CODES ====================
+      match /qr_codes/{qrCodeId} {
+        // Read: Group members can read QR codes
+        allow read: if isAuthenticated() && 
+          isGroupMember(get(/databases/$(database)/documents/family_groups/$(groupId)).data);
+        
+        // Create/Update: Only group admin can create/update QR codes
+        allow create, update: if isAuthenticated() && 
+          get(/databases/$(database)/documents/family_groups/$(groupId)).data.adminId == getUserId();
+        
+        // Delete: Only group admin can delete QR codes
+        allow delete: if isAuthenticated() && 
+          get(/databases/$(database)/documents/family_groups/$(groupId)).data.adminId == getUserId();
+      }
+    }
+    
+    // ==================== ALERT SUBSCRIPTIONS ====================
+    match /alert_subscriptions/{token} {
+      // Allow read/write for authenticated users OR allow anonymous access for FCM token sync
+      // FCM token sync doesn't require user authentication
+      allow read, write: if true; // Allow all authenticated and unauthenticated access
+    }
+    
+    // ==================== EARTHQUAKES (Public read, admin write) ====================
+    match /earthquakes/{earthquakeId} {
+      // Anyone can read earthquakes
+      allow read: if true;
+      
+      // Only server (via Cloud Functions) can write
+      allow write: if false;
+    }
+    
+    // ==================== SOS CALLS ====================
+    match /sos_calls/{callId} {
+      // List/Query: Authenticated users can query nearby SOS calls
+      // This allows queries with where clauses on status, location.latitude, location.longitude
+      allow list: if isAuthenticated();
+      
+      // Read: Anyone can read active SOS calls (for nearby users)
+      allow get: if isAuthenticated();
+      
+      // Create: Authenticated users can create SOS calls
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == getUserId();
+      
+      // Update: The user who created it OR users who accepted help can update
+      allow update: if isAuthenticated() && (
+        resource.data.userId == getUserId() ||
+        (resource.data.helpAcceptedBy != null && getUserId() in resource.data.helpAcceptedBy)
+      );
+      
+      // Delete: Only the user who created it
+      allow delete: if isAuthenticated() && 
+        resource.data.userId == getUserId();
+    }
+    
+    // ==================== USERS (PREMIUM CHECK) ====================
+    match /users/{userId} {
+      // Read: Users can read their own data
+      allow read: if isAuthenticated() && userId == getUserId();
+      
+      // Write: Users can write to their own document (for premium sync)
+      // CRITICAL: This allows users to sync their premium status from client
+      // Security Note: We trust the client here because the premium status
+      // comes from Google Play Billing which is secure.
+      // Server-side validation can be added later with Cloud Functions if needed.
+      allow write: if isAuthenticated() && userId == getUserId();
+    }
+    
+    // ==================== DEFAULT DENY ====================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+

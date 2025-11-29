@@ -1,0 +1,1740 @@
+/**
+ * Firebase Functions - Erken Uyarı Sistemi (EMSC + USGS)
+ *
+ * Schedule:
+ *  - EMSC: Her 5-10 saniyede bir kontrol (REST API - WebSocket alternatifi)
+ *  - USGS: Her 15 saniyede bir kontrol (Global depremler)
+ *  - ERKEN UYARI: Sadece 3 dakikadan yeni depremler için direkt FCM bildirimi gönderir
+ *  - Firestore'a yazma YOK - sadece bildirim gönderilir
+ *  - Topic bazlı geo-hashing: Şehir/bölge topic'lerine gönderim (maliyet optimizasyonu)
+ *  - Sends push notification via FCM topics (MAX 3 dakika içinde)
+ * 
+ * NOT: AFAD kaldırıldı - EMSC daha hızlı ve güvenilir
+ */
+
+const functions = require('firebase-functions');
+const admin = require('firebase-admin');
+const axios = require('axios');
+
+admin.initializeApp();
+
+const firestore = admin.firestore();
+
+/**
+ * Güvenlik: Admin-only endpoint kontrolü
+ * Sadece Firebase Admin kullanıcıları erişebilir
+ */
+async function requireAdminAuth(req) {
+  // Secret token kontrolü (environment variable)
+  const secretToken = functions.config().admin?.secret_token;
+  const providedToken = req.headers['x-admin-token'] || req.query.token;
+  
+  if (secretToken && providedToken === secretToken) {
+    return true;
+  }
+  
+  // Firebase Auth token kontrolü (opsiyonel, daha güvenli)
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    try {
+      const idToken = authHeader.split('Bearer ')[1];
+      const decodedToken = await admin.auth().verifyIdToken(idToken);
+      
+      // Admin kullanıcı kontrolü (custom claim veya email kontrolü)
+      if (decodedToken.admin === true || decodedToken.email === functions.config().admin?.email) {
+        return true;
+      }
+    } catch (error) {
+      console.error('[requireAdminAuth] Token verification failed:', error);
+    }
+  }
+  
+  throw new functions.https.HttpsError('permission-denied', 'Admin access required');
+}
+
+/**
+ * Güvenlik: Rate limiting kontrolü (basit in-memory cache)
+ */
+const rateLimitCache = new Map();
+const RATE_LIMIT_WINDOW = 60 * 1000; // 1 dakika
+const RATE_LIMIT_MAX_REQUESTS = 5; // 5 istek/dakika
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const key = `rate_limit_${ip}`;
+  
+  if (!rateLimitCache.has(key)) {
+    rateLimitCache.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW });
+    return true;
+  }
+  
+  const limit = rateLimitCache.get(key);
+  
+  if (now > limit.resetAt) {
+    limit.count = 1;
+    limit.resetAt = now + RATE_LIMIT_WINDOW;
+    return true;
+  }
+  
+  if (limit.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return false;
+  }
+  
+  limit.count++;
+  return true;
+}
+
+// EMSC REST API (WebSocket alternatifi - daha sık polling)
+const EMSC_URL = 'https://www.seismicportal.eu/fdsnws/event/1/query';
+const USGS_URL = 'https://earthquake.usgs.gov/fdsnws/event/1/query';
+
+// Türkiye ve çevresi için sınırlar (EMSC için)
+const TURKEY_BOUNDS = {
+  minlat: 36,
+  maxlat: 42,
+  minlon: 26,
+  maxlon: 45,
+};
+
+// EMSC: Her 10 saniyede bir kontrol (Cloud Scheduler minimum 1 dakika, içinde 6 kez kontrol)
+// EMSC REST API kullanarak WebSocket'e yakın hız (1-2 saniye gecikme hedefi)
+const EMSC_CHECK_INTERVAL_MS = 10_000; // Her 10 saniyede bir kontrol
+
+exports.pollEmscEarthquakes = functions
+    .runWith({timeoutSeconds: 120, memory: '256MB'})
+    .pubsub
+    .schedule('every 1 minutes')
+    .onRun(async () => {
+      // Her 1 dakikada bir çalış, içinde 6 kez kontrol yap (her 10 saniyede bir)
+      // Toplam: Her 10 saniyede bir kontrol = HIZLI! (WebSocket'e yakın)
+      await pollAndNotifyEmsc(); // 0. saniye
+      await delay(EMSC_CHECK_INTERVAL_MS);
+      await pollAndNotifyEmsc(); // 10. saniye
+      await delay(EMSC_CHECK_INTERVAL_MS);
+      await pollAndNotifyEmsc(); // 20. saniye
+      await delay(EMSC_CHECK_INTERVAL_MS);
+      await pollAndNotifyEmsc(); // 30. saniye
+      await delay(EMSC_CHECK_INTERVAL_MS);
+      await pollAndNotifyEmsc(); // 40. saniye
+      await delay(EMSC_CHECK_INTERVAL_MS);
+      await pollAndNotifyEmsc(); // 50. saniye
+      return null;
+    });
+
+// USGS polling: Her 15 saniyede bir kontrol (Cloud Scheduler minimum 1 dakika, içinde 4 kez kontrol)
+exports.pollUsgsEarthquakes = functions
+    .runWith({timeoutSeconds: 120, memory: '256MB'})
+    .pubsub
+    .schedule('every 1 minutes')
+    .onRun(async () => {
+      // Her 1 dakikada bir çalış, içinde 4 kez kontrol yap (her 15 saniyede bir)
+      // Toplam: Her 15 saniyede bir kontrol = HIZLI!
+      await pollAndNotifyUsgs(); // 0. saniye
+      await delay(15000);
+      await pollAndNotifyUsgs(); // 15. saniye
+      await delay(15000);
+      await pollAndNotifyUsgs(); // 30. saniye
+      await delay(15000);
+      await pollAndNotifyUsgs(); // 45. saniye
+      return null;
+    });
+
+async function pollAndNotifyEmsc() {
+  const pollStartTime = Date.now();
+  try {
+    console.log('[pollAndNotifyEmsc] Starting poll at', new Date().toISOString());
+    
+    const fetchStartTime = Date.now();
+    const earthquakes = await fetchRecentEmscEarthquakes();
+    const fetchDuration = Date.now() - fetchStartTime;
+    
+    if (!earthquakes.length) {
+      console.log(`[pollAndNotifyEmsc] No earthquakes fetched (${fetchDuration}ms)`);
+      return;
+    }
+
+    console.log(`[pollAndNotifyEmsc] Fetched ${earthquakes.length} earthquakes in ${fetchDuration}ms`);
+
+    const processStartTime = Date.now();
+    await processEarthquakes(earthquakes, 'EMSC');
+    const processDuration = Date.now() - processStartTime;
+    
+    const totalDuration = Date.now() - pollStartTime;
+    console.log(`[pollAndNotifyEmsc] Completed in ${totalDuration}ms (fetch: ${fetchDuration}ms, process: ${processDuration}ms)`);
+  } catch (error) {
+    const totalDuration = Date.now() - pollStartTime;
+    console.error(`[pollAndNotifyEmsc] Error after ${totalDuration}ms:`, error);
+    console.error('[pollAndNotifyEmsc] Stack:', error.stack);
+  }
+}
+
+async function pollAndNotifyUsgs() {
+  const pollStartTime = Date.now();
+  try {
+    console.log('[pollAndNotifyUsgs] Starting poll at', new Date().toISOString());
+    const now = new Date();
+    const start = new Date(now.getTime() - 60 * 60 * 1000); // Son 1 saat
+    
+    const fetchStartTime = Date.now();
+    const earthquakes = await fetchUsgsEarthquakes({
+      start,
+      end: now,
+      limit: 100,
+      minMagnitude: 1.0,
+    });
+    const fetchDuration = Date.now() - fetchStartTime;
+    
+    if (!earthquakes.length) {
+      console.log(`[pollAndNotifyUsgs] No earthquakes fetched (${fetchDuration}ms)`);
+      return;
+    }
+
+    console.log(`[pollAndNotifyUsgs] Fetched ${earthquakes.length} earthquakes in ${fetchDuration}ms`);
+
+    const processStartTime = Date.now();
+    await processEarthquakes(earthquakes, 'USGS');
+    const processDuration = Date.now() - processStartTime;
+    
+    const totalDuration = Date.now() - pollStartTime;
+    console.log(`[pollAndNotifyUsgs] Completed in ${totalDuration}ms (fetch: ${fetchDuration}ms, process: ${processDuration}ms)`);
+  } catch (error) {
+    const totalDuration = Date.now() - pollStartTime;
+    console.error(`[pollAndNotifyUsgs] Error after ${totalDuration}ms:`, error);
+    console.error('[pollAndNotifyUsgs] Stack:', error.stack);
+  }
+}
+
+/**
+ * Duplicate kontrolü - in-memory cache (Firestore'a yazmıyoruz, bu yüzden cache kullanıyoruz)
+ * CRITICAL: Sadece aynı kaynak için duplicate kontrolü yap
+ * Farklı kaynaklardan gelen aynı deprem için duplicate sayma (AFAD vs USGS)
+ * 
+ * ERKEN UYARI: Son 5 dakika içindeki depremleri cache'de tut
+ * OPTIMIZE: Cache temizleme sadece gerektiğinde yapılır (her 10 kontrol'de bir - performans için)
+ */
+const processedQuakesCache = new Map(); // Key: `${source}_${quakeId}`, Value: timestamp
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 dakika
+let _cacheCleanupCounter = 0;
+const CACHE_CLEANUP_INTERVAL = 10; // Her 10 kontrol'de bir cache temizle
+
+function checkDuplicate(quake, source) {
+  try {
+    const cacheKey = `${source}_${quake.id}`;
+    const now = Date.now();
+    
+    // OPTIMIZE: Cache temizleme sadece gerektiğinde yapılır (performans için)
+    _cacheCleanupCounter++;
+    if (_cacheCleanupCounter >= CACHE_CLEANUP_INTERVAL) {
+      _cacheCleanupCounter = 0;
+      let cleanedCount = 0;
+      for (const [key, timestamp] of processedQuakesCache.entries()) {
+        if (now - timestamp > CACHE_TTL_MS) {
+          processedQuakesCache.delete(key);
+          cleanedCount++;
+        }
+      }
+      if (cleanedCount > 0) {
+        console.log(`[checkDuplicate] Cache cleaned: ${cleanedCount} old entries removed, ${processedQuakesCache.size} remaining`);
+      }
+    }
+    
+    // Duplicate kontrolü
+    if (processedQuakesCache.has(cacheKey)) {
+      console.log(`[checkDuplicate] Duplicate found for quake ${quake.id} (source: ${source})`);
+      return true;
+    }
+    
+    // Cache'e ekle
+    processedQuakesCache.set(cacheKey, now);
+    return false; // Duplicate değil
+  } catch (error) {
+    console.error('[checkDuplicate] Error:', error);
+    console.error('[checkDuplicate] Stack:', error.stack);
+    // Hata durumunda güvenli tarafta kal (duplicate say, skip et)
+    return true;
+  }
+}
+
+async function processEarthquakes(earthquakes, source) {
+  let processed = 0;
+  let skipped = 0;
+  let notificationSkipped = 0;
+
+  // ERKEN UYARI SİSTEMİ: MAX 3 dakika içinde bildirim gönder
+  // Firestore'a yazma YOK - sadece direkt FCM bildirimi
+  const now = new Date();
+  const maxAgeForNotificationMinutes = 3; // ERKEN UYARI: 3 dakika
+  const maxAgeForNotificationMs = maxAgeForNotificationMinutes * 60 * 1000;
+
+  console.log(`[processEarthquakes] Starting processing ${earthquakes.length} earthquakes from ${source} (ERKEN UYARI: ${maxAgeForNotificationMinutes} minutes)`);
+
+  // Bildirim için uygun depremler (3 dakikadan yeni)
+  const quakesForNotification = [];
+
+  for (const quake of earthquakes) {
+    // ERKEN UYARI: Yaş kontrolü - 3 dakikadan eski depremler için bildirim gönderme
+    const quakeTime = new Date(quake.occurredAt);
+    const ageMs = now.getTime() - quakeTime.getTime();
+    const ageMinutes = ageMs / 60000;
+    
+    if (ageMs > maxAgeForNotificationMs) {
+      console.log(`[processEarthquakes] Skipping old quake for notification: ${quake.id}, age: ${ageMinutes.toFixed(1)} minutes (max: ${maxAgeForNotificationMinutes} minutes)`);
+      skipped++;
+      notificationSkipped++;
+      continue;
+    }
+
+    // In-memory duplicate kontrolü (sadece aynı kaynak için)
+    const isDuplicate = checkDuplicate(quake, source);
+    if (isDuplicate) {
+      console.log(`[processEarthquakes] Skipping duplicate quake: ${quake.id} (source: ${source})`);
+      skipped++;
+      continue;
+    }
+
+    processed++;
+    quakesForNotification.push(quake);
+  }
+
+  console.log(`[processEarthquakes] Found ${quakesForNotification.length} earthquakes suitable for notification (≤${maxAgeForNotificationMinutes} minutes old)`);
+
+  // CRITICAL: Bildirimleri sıralı gönder (sadece 3 dakikadan yeni depremler için)
+  if (quakesForNotification.length > 0) {
+    console.log(`[processEarthquakes] Sending notifications for ${quakesForNotification.length} recent quakes (≤${maxAgeForNotificationMinutes} minutes old)`);
+    for (const quake of quakesForNotification) {
+      await notifySubscribers(quake, true);
+    }
+  } else {
+    console.log(`[processEarthquakes] No recent quakes for notification (all ${earthquakes.length} quakes are >${maxAgeForNotificationMinutes} minutes old)`);
+  }
+
+  console.log(`[processEarthquakes] Completed (${source}): ${processed} processed, ${skipped} skipped (duplicate/old), ${notificationSkipped} skipped for notification (old)`);
+}
+
+/**
+ * AFAD API tarih formatı: YYYY-MM-DD HH:mm:ss veya YYYY-MM-DDThh:mm:ss
+ * Dokümantasyon: https://deprem.afad.gov.tr/event-service
+ */
+function formatAfadDate(date) {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  const hours = String(date.getUTCHours()).padStart(2, '0');
+  const minutes = String(date.getUTCMinutes()).padStart(2, '0');
+  const seconds = String(date.getUTCSeconds()).padStart(2, '0');
+  // AFAD API boşluk veya T kabul ediyor - boşluk kullanıyoruz
+  return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
+}
+
+/**
+ * AFAD API'den gelen raw item'ı normalize eder
+ */
+function parseAfadEvent(item) {
+  // AFAD API tarih formatı: "2025-11-18T20:20:18" veya "2025-11-18 20:20:18"
+  let occurredAt = new Date();
+  try {
+    if (item.date) {
+      const dateStr = item.date.toString().replace(' ', 'T');
+      occurredAt = new Date(dateStr);
+    } else if (item.time) {
+      occurredAt = new Date(item.time);
+    }
+  } catch (e) {
+    console.log(`[parseAfadEvent] Date parse error:`, e.message, item);
+  }
+
+  return {
+    id: item.eventID?.toString() ?? item.id?.toString() ?? item.earthquakeId ?? `${item.date}_${item.latitude}_${item.longitude}`,
+    magnitude: Number(item.mag ?? item.magnitude ?? 0),
+    latitude: Number(item.latitude ?? item.lat ?? 0),
+    longitude: Number(item.longitude ?? item.lot ?? item.lng ?? 0),
+    depth: Number(item.depth ?? 0),
+    location: item.location ?? item.title ?? 'Bilinmeyen Konum',
+    occurredAt: occurredAt.toISOString(),
+    source: 'AFAD',
+  };
+}
+
+/**
+ * USGS API'den gelen raw feature'ı normalize eder
+ */
+function parseUsgsEvent(feature) {
+  const props = feature.properties;
+  const coords = feature.geometry.coordinates;
+  
+  // GeoJSON format: [longitude, latitude, depth]
+  const longitude = coords[0];
+  const latitude = coords[1];
+  const depth = coords[2] || 0;
+  
+  // USGS time: milliseconds since epoch
+  const occurredAt = new Date(props.time);
+  
+  return {
+    id: `usgs_${feature.id}`,
+    magnitude: props.mag || 0,
+    latitude: latitude,
+    longitude: longitude,
+    depth: depth,
+    location: props.place || 'Unknown Location',
+    occurredAt: occurredAt.toISOString(),
+    source: 'USGS',
+  };
+}
+
+/**
+ * EMSC API'den gelen raw feature'ı normalize eder (USGS ile aynı format - GeoJSON)
+ */
+function parseEmscEvent(feature) {
+  const props = feature.properties;
+  const coords = feature.geometry.coordinates;
+  
+  // GeoJSON format: [longitude, latitude, depth]
+  const longitude = coords[0];
+  const latitude = coords[1];
+  const depth = coords[2] || 0;
+  
+  // EMSC time: milliseconds since epoch (USGS ile aynı)
+  const occurredAt = new Date(props.time);
+  
+  return {
+    id: `emsc_${feature.id || props.eventID || Date.now()}`,
+    magnitude: props.mag || 0,
+    latitude: latitude,
+    longitude: longitude,
+    depth: depth,
+    location: props.flynn_region || props.region || 'Unknown Location',
+    occurredAt: occurredAt.toISOString(),
+    source: 'EMSC',
+  };
+}
+
+/**
+ * USGS API'den deprem verilerini çeker
+ * @param {Object} options - Query options
+ * @param {Date} options.start - Başlangıç tarihi (ZORUNLU)
+ * @param {Date} options.end - Bitiş tarihi (ZORUNLU)
+ * @param {number} options.limit - Maksimum sonuç sayısı
+ * @param {number} options.minMagnitude - Minimum magnitude
+ * @returns {Promise<Array>} Deprem listesi
+ */
+async function fetchUsgsEarthquakes({start, end, limit = 100, minMagnitude = 1.0}) {
+  try {
+    const startStr = start.toISOString();
+    const endStr = end.toISOString();
+    
+    const params = new URLSearchParams({
+      format: 'geojson',
+      starttime: startStr,
+      endtime: endStr,
+      minmagnitude: minMagnitude.toString(),
+      orderby: 'time',
+      limit: limit.toString(),
+    });
+    
+    const url = `${USGS_URL}?${params.toString()}`;
+    console.log(`[fetchUsgsEarthquakes] Request: ${startStr} to ${endStr}`);
+    console.log(`[fetchUsgsEarthquakes] URL: ${url}`);
+    
+    const requestStartTime = Date.now();
+    const response = await axios.get(url, {
+      timeout: 20000,
+      headers: {
+        'Accept': 'application/json',
+        'User-Agent': 'EarthquakeHub/1.0',
+      },
+    });
+    const requestDuration = Date.now() - requestStartTime;
+    
+    console.log(`[fetchUsgsEarthquakes] Response received in ${requestDuration}ms, status: ${response.status}`);
+    console.log(`[fetchUsgsEarthquakes] Response headers:`, JSON.stringify(response.headers));
+    
+    if (!response.data || !response.data.features) {
+      console.error(`[fetchUsgsEarthquakes] Invalid response format - data:`, typeof response.data);
+      console.error(`[fetchUsgsEarthquakes] Response data sample:`, JSON.stringify(response.data).substring(0, 500));
+      return [];
+    }
+    
+    console.log(`[fetchUsgsEarthquakes] Response contains ${response.data.features.length} features`);
+    
+    const earthquakes = response.data.features.map(parseUsgsEvent);
+    console.log(`[fetchUsgsEarthquakes] Parsed ${earthquakes.length} earthquakes`);
+    
+    if (earthquakes.length > 0) {
+      console.log(`[fetchUsgsEarthquakes] Sample quake:`, {
+        id: earthquakes[0].id,
+        magnitude: earthquakes[0].magnitude,
+        location: earthquakes[0].location,
+        occurredAt: earthquakes[0].occurredAt,
+      });
+    }
+    
+    return earthquakes;
+  } catch (error) {
+    console.error('[fetchUsgsEarthquakes] CRITICAL ERROR:', error.message);
+    console.error('[fetchUsgsEarthquakes] Error name:', error.name);
+    console.error('[fetchUsgsEarthquakes] Error stack:', error.stack);
+    
+    if (error.response) {
+      console.error('[fetchUsgsEarthquakes] Response status:', error.response.status);
+      console.error('[fetchUsgsEarthquakes] Response headers:', JSON.stringify(error.response.headers));
+      console.error('[fetchUsgsEarthquakes] Response data:', JSON.stringify(error.response.data).substring(0, 1000));
+    }
+    if (error.request) {
+      console.error('[fetchUsgsEarthquakes] No response received - network error');
+      console.error('[fetchUsgsEarthquakes] Request config:', JSON.stringify({
+        url: error.config?.url,
+        method: error.config?.method,
+        timeout: error.config?.timeout,
+      }));
+    }
+    if (error.code) {
+      console.error('[fetchUsgsEarthquakes] Error code:', error.code);
+    }
+    
+    return [];
+  }
+}
+
+/**
+ * EMSC API'den deprem verilerini çeker (AFAD yerine - daha hızlı)
+ * @param {Object} options - Query options
+ * @param {Date} options.start - Başlangıç tarihi (ZORUNLU)
+ * @param {Date} options.end - Bitiş tarihi (ZORUNLU)
+ * @param {number} options.limit - Maksimum sonuç sayısı
+ * @param {Object} options.bounds - Coğrafi sınırlar {minlat, maxlat, minlon, maxlon}
+ * @returns {Promise<Array>} Deprem listesi
+ */
+async function fetchEmscEarthquakes({start, end, limit = 50, bounds = TURKEY_BOUNDS}) {
+  try {
+    // EMSC API: FDSN format (USGS ile uyumlu)
+    if (!start || !end) {
+      throw new Error('EMSC API requires start and end parameters');
+    }
+
+    const startStr = start.toISOString();
+    const endStr = end.toISOString();
+    
+    const params = new URLSearchParams({
+      format: 'geojson',
+      starttime: startStr,
+      endtime: endStr,
+      minmagnitude: '2.0', // Minimum magnitude
+      limit: limit.toString(),
+      orderby: 'time', // En yeni depremler önce
+      minlatitude: bounds.minlat.toString(),
+      maxlatitude: bounds.maxlat.toString(),
+      minlongitude: bounds.minlon.toString(),
+      maxlongitude: bounds.maxlon.toString(),
+    });
+
+    const url = `${EMSC_URL}?${params.toString()}`;
+    console.log(`[fetchEmscEarthquakes] Request: ${startStr} to ${endStr} (UTC)`);
+    console.log(`[fetchEmscEarthquakes] URL: ${url}`);
+    console.log(`[fetchEmscEarthquakes] Bounds:`, bounds);
+    
+    const requestStartTime = Date.now();
+    const response = await axios.get(url, {
+      timeout: 20000,
+      headers: {
+        'Accept': 'application/json',
+        'User-Agent': 'EarthquakeHub/1.0',
+      },
+    });
+    const requestDuration = Date.now() - requestStartTime;
+    
+    console.log(`[fetchEmscEarthquakes] Response received in ${requestDuration}ms, status: ${response.status}`);
+    
+    if (!response.data || !response.data.features || !Array.isArray(response.data.features)) {
+      console.error(`[fetchEmscEarthquakes] CRITICAL: Invalid response format - expected GeoJSON features array`);
+      return [];
+    }
+
+    console.log(`[fetchEmscEarthquakes] Response contains ${response.data.features.length} earthquakes`);
+
+    const earthquakes = response.data.features.map(parseEmscEvent);
+    console.log(`[fetchEmscEarthquakes] Parsed ${earthquakes.length} earthquakes`);
+    
+    if (earthquakes.length > 0) {
+      console.log(`[fetchEmscEarthquakes] Sample quake:`, {
+        id: earthquakes[0].id,
+        magnitude: earthquakes[0].magnitude,
+        location: earthquakes[0].location,
+        occurredAt: earthquakes[0].occurredAt,
+      });
+    }
+    
+    return earthquakes;
+  } catch (error) {
+    console.error('[fetchEmscEarthquakes] CRITICAL ERROR:', error.message);
+    console.error('[fetchEmscEarthquakes] Error name:', error.name);
+    console.error('[fetchEmscEarthquakes] Error stack:', error.stack);
+    
+    if (error.response) {
+      console.error('[fetchEmscEarthquakes] Response status:', error.response.status);
+      console.error('[fetchEmscEarthquakes] Response data:', JSON.stringify(error.response.data).substring(0, 1000));
+    }
+    if (error.request) {
+      console.error('[fetchEmscEarthquakes] No response received - network error');
+    }
+    if (error.code) {
+      console.error('[fetchEmscEarthquakes] Error code:', error.code);
+    }
+    
+    return [];
+  }
+}
+
+/**
+ * Son depremleri çeker (EMSC - modüler wrapper)
+ */
+async function fetchRecentEmscEarthquakes(limit = 50) {
+  const now = new Date();
+  // CRITICAL: Son 10 dakika içindeki depremleri çek (EMSC hızlı, buffer küçük)
+  const start = new Date(now.getTime() - 10 * 60 * 1000);
+  
+  return await fetchEmscEarthquakes({
+    start,
+    end: now,
+    limit,
+    bounds: TURKEY_BOUNDS,
+  });
+}
+
+async function notifySubscribers(quake, isNewlyDiscovered = true) {
+  const notifyStartTime = Date.now();
+  try {
+    // ERKEN UYARI SİSTEMİ: MAX 3 dakika içinde bildirim gönder
+    // Bildirim SADECE 3 dakikadan yeni depremler için gönderilir
+    const now = new Date();
+    const quakeTime = new Date(quake.occurredAt);
+    const ageMs = now.getTime() - quakeTime.getTime();
+    const ageMinutes = ageMs / (1000 * 60);
+    
+    console.log(`[notifySubscribers] Processing quake ${quake.id} (M${quake.magnitude}, ${quake.location}, age: ${ageMinutes.toFixed(1)} minutes)`);
+    
+    // ERKEN UYARI: 3 dakikadan eski depremler için bildirim gönderme
+    if (ageMinutes > 3) {
+      console.log(`[notifySubscribers] Skipping notification for quake ${quake.id} (age: ${ageMinutes.toFixed(1)} minutes, max: 3 minutes)`);
+      return; // Eski deprem - bildirim gönderme
+    }
+
+    // OPTIMIZE: Sadece bu kaynağı kullanan kullanıcıları çek
+    // Not: Magnitude filtreleme yapamıyoruz çünkü her kullanıcının farklı minMagnitude'ü var
+    // Ama çok düşük magnitude'ler için query yapmayabiliriz (örn: M<2.0)
+    if (quake.magnitude < 2.0) {
+      console.log(`[notifySubscribers] Skipping very low magnitude quake ${quake.id} (M${quake.magnitude}, min: 2.0)`);
+      return;
+    }
+
+    console.log(`[notifySubscribers] Fetching active subscriptions for quake ${quake.id} (source: ${quake.source})`);
+
+    // OPTIMIZE: Firebase maliyet azaltma - dataSource'a göre direkt query yap
+    // İki ayrı query: 1) dataSource === quake.source, 2) dataSource yok/null (sadece AFAD için)
+    const subscriptionStartTime = Date.now();
+    const filteredDocs = [];
+    
+    // Query 1: dataSource === quake.source olan kullanıcılar (direkt filtreleme)
+    const matchingSourceQuery = firestore
+        .collection('alert_subscriptions')
+        .where('criteria.isActive', '==', true)
+        .where('dataSource', '==', quake.source);
+    
+    try {
+      const matchingSourceSnapshot = await matchingSourceQuery.get();
+      filteredDocs.push(...matchingSourceSnapshot.docs);
+      console.log(`[notifySubscribers] Found ${matchingSourceSnapshot.size} subscriptions with dataSource=${quake.source}`);
+    } catch (error) {
+      // Composite index yoksa fallback'e geç
+      console.log(`[notifySubscribers] Query with dataSource failed (index may be missing), using fallback: ${error.message}`);
+    }
+    
+    // Query 2: Eski kullanıcılar (dataSource yok/null) - EMSC veya USGS depremleri için
+    // NOT: AFAD kaldırıldı, artık EMSC kullanıyoruz
+    // Legacy kullanıcılar için: dataSource yoksa varsayılan EMSC (Türkiye için)
+    if (quake.source === 'EMSC' || quake.source === 'USGS') {
+      // dataSource field'ı olmayan veya null olan kullanıcılar
+      // NOT: Firestore'da field yokluğu query'si yok, bu yüzden tüm aktif kullanıcıları çekip filtrele
+      const allActiveQuery = firestore
+          .collection('alert_subscriptions')
+          .where('criteria.isActive', '==', true);
+      
+      try {
+        const allActiveSnapshot = await allActiveQuery.get();
+        // Filtrele: dataSource yok, null veya boş string olanlar (varsayılan EMSC)
+        const legacyUsers = allActiveSnapshot.docs.filter(doc => {
+          const data = doc.data();
+          const userDataSource = data.dataSource;
+          return !userDataSource || userDataSource === null || userDataSource === '';
+        });
+        filteredDocs.push(...legacyUsers);
+        console.log(`[notifySubscribers] Found ${legacyUsers.length} legacy subscriptions (no dataSource - defaulting to ${quake.source})`);
+      } catch (error) {
+        console.error(`[notifySubscribers] Error fetching legacy subscriptions: ${error.message}`);
+      }
+    }
+    
+    const subscriptionDuration = Date.now() - subscriptionStartTime;
+    
+    // Duplicate kontrolü (aynı token birden fazla query'de olabilir)
+    const uniqueDocs = new Map();
+    for (const doc of filteredDocs) {
+      uniqueDocs.set(doc.id, doc);
+    }
+    const finalFilteredDocs = Array.from(uniqueDocs.values());
+
+    console.log(`[notifySubscribers] Fetched ${finalFilteredDocs.length} unique subscriptions in ${subscriptionDuration}ms (optimized query)`);
+
+    // Firestore QuerySnapshot benzeri obje oluştur
+    const subsSnapshot = {
+      empty: filteredDocs.length === 0,
+      size: filteredDocs.length,
+      docs: filteredDocs,
+      forEach: function(callback) {
+        filteredDocs.forEach(callback);
+      },
+    };
+
+    if (subsSnapshot.empty) {
+      console.log(`[notifySubscribers] No active subscriptions found for quake ${quake.id} (source: ${quake.source})`);
+      return;
+    }
+
+    console.log(`[notifySubscribers] Found ${subsSnapshot.size} active subscriptions for ERKEN UYARI quake ${quake.id} (M${quake.magnitude}, ${ageMinutes.toFixed(1)} minutes old, source: ${quake.source})`);
+
+    const messages = [];
+    let filteredCount = 0;
+    
+    subsSnapshot.forEach((doc) => {
+      const data = doc.data();
+      const token = doc.id;
+      const criteria = data.criteria ?? {};
+      const locations = data.locations ?? [];
+      
+      const beforeCount = messages.length;
+      finaliseSubscriptionMessage({
+        token,
+        criteria,
+        locations,
+        quake,
+        messages,
+      });
+      
+      if (messages.length === beforeCount) {
+        filteredCount++;
+        if (filteredCount <= 5) { // İlk 5 filtreleme logla
+          console.log(`[notifySubscribers] Quake ${quake.id} filtered out for token ${token.substring(0, 20)}... (magnitude: ${quake.magnitude}, criteria: minMag=${criteria.minMagnitude}, maxDist=${criteria.maxDistanceKm}km)`);
+        }
+      }
+    });
+
+    if (filteredCount > 5) {
+      console.log(`[notifySubscribers] ... and ${filteredCount - 5} more subscriptions filtered out`);
+    }
+
+    if (messages.length === 0) {
+      console.log(`[notifySubscribers] No messages to send for quake ${quake.id} (all ${subsSnapshot.size} subscriptions filtered out by criteria)`);
+      return;
+    }
+
+    console.log(`[notifySubscribers] Preparing to send ${messages.length} messages for quake ${quake.id} (${filteredCount} filtered out)`);
+
+    // TOPIC BAZLI GEO-HASHING: Deprem konumuna yakın şehir topic'lerine gönder
+    // Bu yaklaşım çok daha hızlı ve maliyet-etkin (tek mesaj, binlerce kullanıcıya ulaşır)
+    const topics = getTopicsFromLocation(quake.latitude, quake.longitude, 150); // 150km yarıçap
+    
+    let topicSent = 0;
+    let topicFailed = 0;
+    
+    if (topics.length > 0) {
+      console.log(`[notifySubscribers] Sending to ${topics.length} topics: ${topics.join(', ')}`);
+      
+      // Her topic'e ayrı mesaj gönder (FCM topic messaging)
+      for (const topic of topics) {
+        try {
+          const topicSendStartTime = Date.now();
+          
+          // Topic'ten /topics/ prefix'ini kaldır (FCM API formatı)
+          const topicName = topic.replace('/topics/', '');
+          
+          await admin.messaging().send({
+            topic: topicName,
+            data: {
+              type: 'earthquake_alert',
+              eventId: quake.id,
+              magnitude: quake.magnitude.toString(),
+              location: quake.location,
+              latitude: quake.latitude.toString(),
+              longitude: quake.longitude.toString(),
+              depth: quake.depth.toString(),
+              occurredAt: quake.occurredAt,
+              source: quake.source,
+            },
+            android: {
+              priority: 'high',
+            },
+            apns: {
+              payload: {
+                aps: {
+                  contentAvailable: true,
+                },
+              },
+            },
+          });
+          
+          const topicSendDuration = Date.now() - topicSendStartTime;
+          topicSent++;
+          console.log(`[notifySubscribers] Successfully sent to topic ${topic} in ${topicSendDuration}ms`);
+        } catch (error) {
+          topicFailed++;
+          console.error(`[notifySubscribers] Error sending to topic ${topic}:`, error.message);
+        }
+      }
+      
+      console.log(`[notifySubscribers] Topic messaging: ${topicSent} sent, ${topicFailed} failed`);
+    } else {
+      console.log(`[notifySubscribers] No topics found for quake location (${quake.latitude}, ${quake.longitude}) - using token-based fallback`);
+    }
+
+    // FALLBACK: Topic'e abone olmayan kullanıcılar için token bazlı gönderim
+    // (Eski sistem - topic subscription yaygınlaşınca bu kısım azalacak)
+    let totalSent = topicSent; // Topic gönderimlerini say
+    let totalFailed = topicFailed;
+    let batchNumber = 0;
+
+    while (messages.length) {
+      const batch = messages.splice(0, 100);
+      batchNumber++;
+      
+      try {
+        const sendStartTime = Date.now();
+        await admin.messaging().sendEach(batch);
+        const sendDuration = Date.now() - sendStartTime;
+        
+        totalSent += batch.length;
+        console.log(`[notifySubscribers] Successfully sent batch ${batchNumber} (${batch.length} messages) for quake ${quake.id} in ${sendDuration}ms`);
+      } catch (error) {
+        totalFailed += batch.length;
+        console.error(`[notifySubscribers] CRITICAL: Error sending batch ${batchNumber} for quake ${quake.id}:`, error.message);
+        console.error(`[notifySubscribers] Error code:`, error.code);
+        console.error(`[notifySubscribers] Error stack:`, error.stack);
+        
+        // Invalid token hatası kontrolü
+        if (error.code === 'messaging/invalid-registration-token' || error.code === 'messaging/registration-token-not-registered') {
+          console.error(`[notifySubscribers] Invalid token detected in batch ${batchNumber}, continuing with next batch`);
+        }
+      }
+    }
+
+    const notifyDuration = Date.now() - notifyStartTime;
+    const totalTimeFromQuake = now.getTime() - quakeTime.getTime();
+    console.log(`[notifySubscribers] Completed for quake ${quake.id}: ${totalSent} sent (${topicSent} topics, ${totalSent - topicSent} tokens), ${totalFailed} failed in ${notifyDuration}ms`);
+    console.log(`[notifySubscribers] ERKEN UYARI PERFORMANS: Deprem oluşumundan ${(totalTimeFromQuake / 1000).toFixed(1)}s sonra bildirim gönderildi (${ageMinutes.toFixed(1)} dakika yaşında)`);
+  } catch (error) {
+    const notifyDuration = Date.now() - notifyStartTime;
+    console.error(`[notifySubscribers] CRITICAL ERROR for quake ${quake.id} after ${notifyDuration}ms:`, error.message);
+    console.error(`[notifySubscribers] Error name:`, error.name);
+    console.error(`[notifySubscribers] Error stack:`, error.stack);
+  }
+}
+
+function finaliseSubscriptionMessage({
+  token,
+  criteria,
+  locations,
+  quake,
+  messages,
+}) {
+  if (!locations.length) {
+    console.log(`[finaliseSubscriptionMessage] No locations for token ${token.substring(0, 20)}...`);
+    return;
+  }
+  
+  const minMagnitude = Number(criteria.minMagnitude ?? 3);
+  if (quake.magnitude < minMagnitude) {
+    console.log(`[finaliseSubscriptionMessage] Quake M${quake.magnitude} < min ${minMagnitude} for token ${token.substring(0, 20)}...`);
+    return;
+  }
+  
+  const maxDistance = Number(criteria.maxDistanceKm ?? 100);
+
+  // OPTIMIZE: Early exit - En yakın konumu bul, maxDistance'i aşarsa dur
+  let nearestLocation = null;
+  let nearestDistance = Number.MAX_SAFE_INTEGER;
+  
+  for (const location of locations) {
+    const distance = haversineDistance(
+        quake.latitude,
+        quake.longitude,
+        Number(location.lat ?? 0),
+        Number(location.lng ?? 0),
+    );
+    
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestLocation = location.name ?? 'Kayıtlı Konum';
+    }
+    
+    // OPTIMIZE: Early exit - Eğer bir konum yakınsa (maxDistance içindeyse), diğerlerini kontrol etmeye gerek yok
+    if (nearestDistance <= maxDistance) {
+      break; // Yakın konum bulundu, diğerlerini kontrol etme
+    }
+  }
+
+  if (!nearestLocation) {
+    nearestLocation = 'Kayıtlı Konum';
+  }
+
+  if (nearestDistance > maxDistance) {
+    console.log(`[finaliseSubscriptionMessage] Distance ${nearestDistance.toFixed(2)}km > max ${maxDistance}km for token ${token.substring(0, 20)}...`);
+    return;
+  }
+
+  console.log(`[finaliseSubscriptionMessage] Adding message for token ${token.substring(0, 20)}..., distance: ${nearestDistance.toFixed(2)}km`);
+
+  messages.push({
+    token,
+    data: {
+      type: 'earthquake_alert',
+      eventId: quake.id,
+      magnitude: quake.magnitude.toString(),
+      location: quake.location,
+      latitude: quake.latitude.toString(),
+      longitude: quake.longitude.toString(),
+      depth: quake.depth.toString(),
+      occurredAt: quake.occurredAt,
+      distanceKm: nearestDistance.toFixed(2),
+      nearestLocation: nearestLocation,
+      source: quake.source,
+    },
+    android: {
+      priority: 'high',
+    },
+    apns: {
+      payload: {
+        aps: {
+          contentAvailable: true,
+        },
+      },
+    },
+  });
+}
+
+/**
+ * TOPIC BAZLI GEO-HASHING: Konumdan şehir topic'i oluştur
+ * Türkiye'nin büyük şehirlerini kullanarak en yakın şehri bulur
+ * Topic format: /topics/istanbul, /topics/izmir, /topics/ankara
+ */
+const TURKEY_MAJOR_CITIES = [
+  { name: 'istanbul', lat: 41.0082, lng: 28.9784 },
+  { name: 'ankara', lat: 39.9334, lng: 32.8597 },
+  { name: 'izmir', lat: 38.4192, lng: 27.1287 },
+  { name: 'bursa', lat: 40.1826, lng: 29.0665 },
+  { name: 'antalya', lat: 36.8969, lng: 30.7133 },
+  { name: 'adana', lat: 37.0000, lng: 35.3213 },
+  { name: 'gaziantep', lat: 37.0662, lng: 37.3833 },
+  { name: 'konya', lat: 37.8746, lng: 32.4932 },
+  { name: 'kayseri', lat: 38.7312, lng: 35.4787 },
+  { name: 'eskisehir', lat: 39.7767, lng: 30.5206 },
+  { name: 'diyarbakir', lat: 37.9144, lng: 40.2306 },
+  { name: 'samsun', lat: 41.2867, lng: 36.3300 },
+  { name: 'denizli', lat: 37.7765, lng: 29.0864 },
+  { name: 'sanliurfa', lat: 37.1674, lng: 38.7955 },
+  { name: 'adapazari', lat: 40.7569, lng: 30.3781 },
+  { name: 'malatya', lat: 38.3552, lng: 38.3095 },
+  { name: 'kahramanmaras', lat: 37.5858, lng: 36.9371 },
+  { name: 'erzurum', lat: 39.9043, lng: 41.2679 },
+  { name: 'van', lat: 38.4891, lng: 43.4089 },
+  { name: 'batman', lat: 37.8812, lng: 41.1351 },
+  { name: 'elazig', lat: 38.6748, lng: 39.2226 },
+  { name: 'tokat', lat: 40.3236, lng: 36.5522 },
+  { name: 'sivas', lat: 39.7477, lng: 37.0179 },
+  { name: 'trabzon', lat: 41.0015, lng: 39.7178 },
+  { name: 'ordu', lat: 40.9839, lng: 37.8764 },
+  { name: 'afyon', lat: 38.7569, lng: 30.5387 },
+  { name: 'aydin', lat: 37.8450, lng: 27.8398 },
+  { name: 'balikesir', lat: 39.6484, lng: 27.8826 },
+  { name: 'manisa', lat: 38.6191, lng: 27.4289 },
+  { name: 'tekirdag', lat: 40.9833, lng: 27.5167 },
+  { name: 'mugla', lat: 37.2153, lng: 28.3636 },
+  { name: 'mardin', lat: 37.3131, lng: 40.7436 },
+  { name: 'agri', lat: 39.7191, lng: 43.0513 },
+  { name: 'ardahan', lat: 41.1104, lng: 42.7022 },
+  { name: 'artvin', lat: 41.1828, lng: 41.8183 },
+  { name: 'bingol', lat: 38.8847, lng: 40.4986 },
+  { name: 'bitlis', lat: 38.4000, lng: 42.1167 },
+  { name: 'canakkale', lat: 40.1553, lng: 26.4142 },
+  { name: 'corum', lat: 40.5506, lng: 34.9556 },
+  { name: 'giresun', lat: 40.9128, lng: 38.3895 },
+  { name: 'gumushane', lat: 40.4603, lng: 39.4814 },
+  { name: 'hakkari', lat: 37.5744, lng: 43.7408 },
+  { name: 'igdir', lat: 39.9237, lng: 44.0450 },
+  { name: 'isparta', lat: 37.7648, lng: 30.5566 },
+  { name: 'karabuk', lat: 41.2061, lng: 32.6204 },
+  { name: 'karaman', lat: 37.1811, lng: 33.2150 },
+  { name: 'kars', lat: 40.6012, lng: 43.0975 },
+  { name: 'kastamonu', lat: 41.3767, lng: 33.7767 },
+  { name: 'kirikkale', lat: 39.8468, lng: 33.5153 },
+  { name: 'kirklareli', lat: 41.7370, lng: 27.2250 },
+  { name: 'kirsehir', lat: 39.1425, lng: 34.1709 },
+  { name: 'kilis', lat: 36.7184, lng: 37.1212 },
+  { name: 'osmaniye', lat: 37.0742, lng: 36.2478 },
+  { name: 'rize', lat: 41.0201, lng: 40.5234 },
+  { name: 'sirnak', lat: 37.5164, lng: 42.4611 },
+  { name: 'sinop', lat: 42.0264, lng: 35.1551 },
+  { name: 'tunceli', lat: 39.1079, lng: 39.5401 },
+  { name: 'usak', lat: 38.6823, lng: 29.4082 },
+  { name: 'yalova', lat: 40.6500, lng: 29.2667 },
+  { name: 'yozgat', lat: 39.8200, lng: 34.8044 },
+  { name: 'zonguldak', lat: 41.4564, lng: 31.7987 },
+];
+
+/**
+ * Deprem konumuna en yakın şehri bul ve topic oluştur
+ * @param {number} lat - Deprem enlemi
+ * @param {number} lng - Deprem boylamı
+ * @param {number} maxDistanceKm - Maksimum mesafe (km) - bu mesafeden uzaksa null döner
+ * @returns {string|null} Topic adı (/topics/istanbul) veya null
+ */
+function getTopicFromLocation(lat, lng, maxDistanceKm = 200) {
+  let nearestCity = null;
+  let nearestDistance = Number.MAX_SAFE_INTEGER;
+  
+  for (const city of TURKEY_MAJOR_CITIES) {
+    const distance = haversineDistance(lat, lng, city.lat, city.lng);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestCity = city;
+    }
+  }
+  
+  // Eğer en yakın şehir maxDistanceKm'den uzaksa, null döner
+  if (nearestDistance > maxDistanceKm) {
+    return null;
+  }
+  
+  // Topic formatı: /topics/istanbul (FCM topic formatı)
+  return `/topics/${nearestCity.name}`;
+}
+
+/**
+ * Deprem konumuna yakın tüm şehirleri bul (çoklu topic gönderimi için)
+ * @param {number} lat - Deprem enlemi
+ * @param {number} lng - Deprem boylamı
+ * @param {number} radiusKm - Yarıçap (km)
+ * @returns {Array<string>} Topic listesi [/topics/istanbul, /topics/bursa]
+ */
+function getTopicsFromLocation(lat, lng, radiusKm = 150) {
+  const topics = [];
+  
+  for (const city of TURKEY_MAJOR_CITIES) {
+    const distance = haversineDistance(lat, lng, city.lat, city.lng);
+    if (distance <= radiusKm) {
+      topics.push(`/topics/${city.name}`);
+    }
+  }
+  
+  return topics;
+}
+
+function haversineDistance(lat1, lon1, lat2, lon2) {
+  const toRad = (value) => (value * Math.PI) / 180;
+  const earthRadius = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadius * c;
+}
+
+async function updateLastProcessed(timestamp) {
+  await firestore.collection('system').doc('afad_monitor').set(
+      {
+        lastProcessed: timestamp,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      {merge: true},
+  );
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// CRITICAL: Eski deprem kayıtlarını temizleme fonksiyonu
+// Bildirim gönderildikten sonra 30 dakika içinde olan tüm depremleri siler
+// Firestore maliyetini optimize eder ve gereksiz veri birikimini önler
+exports.cleanupOldEarthquakes = functions
+    .runWith({timeoutSeconds: 300, memory: '256MB'})
+    .pubsub
+    .schedule('every 5 minutes') // Her 5 dakikada bir çalış
+    .timeZone('Europe/Istanbul')
+    .onRun(async () => {
+      try {
+        const now = new Date();
+        // Son 30 dakikadan eski depremleri sil
+        const cutoffTime = new Date(now.getTime() - 30 * 60 * 1000); // 30 dakika önce
+        const cutoffTimestamp = admin.firestore.Timestamp.fromDate(cutoffTime);
+        
+        console.log(`[cleanupOldEarthquakes] Starting cleanup at ${now.toISOString()}, cutoff: ${cutoffTime.toISOString()}`);
+        
+        // occurredAt field'ına göre eski depremleri bul
+        // NOT: Firestore'da index gerektirebilir - occurredAt field'ı için index oluşturulmalı
+        const oldEarthquakesQuery = firestore
+            .collection('earthquakes')
+            .where('occurredAt', '<', cutoffTimestamp)
+            .limit(500); // Her seferinde max 500 kayıt sil (batch limit)
+        
+        const snapshot = await oldEarthquakesQuery.get();
+        
+        if (snapshot.empty) {
+          console.log('[cleanupOldEarthquakes] No old earthquakes to delete');
+          return null;
+        }
+        
+        console.log(`[cleanupOldEarthquakes] Found ${snapshot.size} old earthquakes to delete`);
+        
+        // Batch delete (Firestore batch limit: 500)
+        const batch = firestore.batch();
+        let deletedCount = 0;
+        
+        snapshot.docs.forEach((doc) => {
+          batch.delete(doc.ref);
+          deletedCount++;
+        });
+        
+        await batch.commit();
+        
+        console.log(`[cleanupOldEarthquakes] Deleted ${deletedCount} old earthquakes`);
+        
+        // Log kaydet
+        await firestore.collection('system').doc('cleanup_log').set({
+          lastCheck: admin.firestore.FieldValue.serverTimestamp(),
+          deletedCount: deletedCount,
+          cutoffTime: cutoffTime.toISOString(),
+        }, {merge: true});
+        
+        return null;
+      } catch (error) {
+        console.error('[cleanupOldEarthquakes] Error:', error);
+        // Hata olsa bile devam et - bir sonraki çalıştırmada tekrar dener
+        return null;
+      }
+    });
+
+// MANUAL: Tüm eski deprem kayıtlarını silmek için HTTP endpoint
+// Kullanım: https://YOUR_REGION-YOUR_PROJECT.cloudfunctions.net/deleteAllEarthquakes?token=YOUR_SECRET_TOKEN
+// DİKKAT: Bu fonksiyon TÜM deprem kayıtlarını siler!
+// GÜVENLİK: Admin-only, secret token gerekli
+exports.deleteAllEarthquakes = functions
+    .runWith({timeoutSeconds: 540, memory: '512MB'})
+    .https
+    .onRequest(async (req, res) => {
+      try {
+        // Rate limiting
+        const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+        if (!checkRateLimit(clientIp)) {
+          res.status(429).json({
+            success: false,
+            error: 'Rate limit exceeded. Please try again later.',
+          });
+          return;
+        }
+        
+        // Admin authentication
+        await requireAdminAuth(req);
+        
+        console.log('[deleteAllEarthquakes] Starting deletion...');
+        
+        let deletedCount = 0;
+        let batchCount = 0;
+        const batchSize = 500; // Firestore batch limit
+        
+        // Tüm depremleri al ve sil
+        let lastDoc = null;
+        let hasMore = true;
+        
+        while (hasMore) {
+          let query = firestore.collection('earthquakes').limit(batchSize);
+          
+          if (lastDoc) {
+            query = query.startAfter(lastDoc);
+          }
+          
+          const snapshot = await query.get();
+          
+          if (snapshot.empty) {
+            hasMore = false;
+            break;
+          }
+          
+          // Batch delete
+          const batch = firestore.batch();
+          snapshot.docs.forEach((doc) => {
+            batch.delete(doc.ref);
+            deletedCount++;
+          });
+          
+          await batch.commit();
+          batchCount++;
+          
+          console.log(`[deleteAllEarthquakes] Deleted batch ${batchCount}, total: ${deletedCount}`);
+          
+          if (snapshot.docs.length < batchSize) {
+            hasMore = false;
+          } else {
+            lastDoc = snapshot.docs[snapshot.docs.length - 1];
+          }
+        }
+        
+        console.log(`[deleteAllEarthquakes] Completed! Deleted ${deletedCount} documents in ${batchCount} batches`);
+        
+        res.status(200).json({
+          success: true,
+          deletedCount: deletedCount,
+          batches: batchCount,
+        });
+      } catch (error) {
+        console.error('[deleteAllEarthquakes] Error:', error);
+        res.status(500).json({
+          success: false,
+          error: error.message,
+        });
+      }
+    });
+
+// TEST: Manuel olarak deprem kontrolü yapmak için HTTP endpoint
+// Kullanım: https://YOUR_REGION-YOUR_PROJECT.cloudfunctions.net/testPollEarthquakes?token=YOUR_SECRET_TOKEN
+// Bu fonksiyon pollAndNotify() fonksiyonunu manuel olarak çalıştırır
+// GÜVENLİK: Admin-only, secret token gerekli
+exports.testPollEarthquakes = functions
+    .runWith({timeoutSeconds: 120, memory: '256MB'})
+    .https
+    .onRequest(async (req, res) => {
+      try {
+        // Rate limiting
+        const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+        if (!checkRateLimit(clientIp)) {
+          res.status(429).json({
+            success: false,
+            error: 'Rate limit exceeded. Please try again later.',
+          });
+          return;
+        }
+        
+        // Admin authentication
+        await requireAdminAuth(req);
+        
+        console.log('[testPollEarthquakes] Manual test triggered');
+        await pollAndNotify();
+        
+        // Koleksiyonları kontrol et
+        const earthquakesSnapshot = await firestore.collection('earthquakes').limit(1).get();
+        const subscriptionsSnapshot = await firestore.collection('alert_subscriptions').limit(1).get();
+        
+        res.status(200).json({
+          success: true,
+          message: 'Poll completed successfully',
+          collections: {
+            earthquakes: {
+              exists: !earthquakesSnapshot.empty,
+              count: earthquakesSnapshot.size > 0 ? 'has documents' : 'empty',
+            },
+            alert_subscriptions: {
+              exists: !subscriptionsSnapshot.empty,
+              count: subscriptionsSnapshot.size > 0 ? 'has documents' : 'empty',
+            },
+          },
+        });
+      } catch (error) {
+        console.error('[testPollEarthquakes] Error:', error);
+        res.status(500).json({
+          success: false,
+          error: error.message,
+          stack: error.stack,
+        });
+      }
+    });
+
+// ==================== SOS CALLS ====================
+
+/**
+ * SOS çağrılarını otomatik sonlandır (2 saat sonra)
+ * Her 5 dakikada bir çalışır
+ */
+exports.autoCompleteSosCalls = functions
+    .runWith({timeoutSeconds: 60, memory: '256MB'})
+    .pubsub
+    .schedule('every 5 minutes')
+    .onRun(async (context) => {
+      try {
+        const now = admin.firestore.Timestamp.now();
+        const nowDate = now.toDate();
+
+        // 2 saatten eski aktif SOS çağrılarını bul
+        const expiredCallsSnapshot = await firestore
+            .collection('sos_calls')
+            .where('status', '==', 'active')
+            .get();
+
+        let completedCount = 0;
+
+        for (const doc of expiredCallsSnapshot.docs) {
+          const data = doc.data();
+          const expiresAt = data.expiresAt;
+          
+          if (expiresAt) {
+            const expiresDate = new Date(expiresAt);
+            if (expiresDate <= nowDate) {
+              await doc.ref.update({
+                status: 'completed',
+                updatedAt: nowDate.toISOString(),
+              });
+              completedCount++;
+            }
+          }
+        }
+
+        if (completedCount > 0) {
+          console.log(`[autoCompleteSosCalls] Completed ${completedCount} expired SOS calls`);
+        }
+
+        return null;
+      } catch (error) {
+        console.error('[autoCompleteSosCalls] Error:', error);
+        return null;
+      }
+    });
+
+// ==================== SOS NOTIFICATIONS ====================
+
+/**
+ * Free kullanıcılar için SOS bildirimi gönder (veritabanına kaydedilmeden)
+ * HTTP callable function - direkt çağrılabilir
+ */
+exports.sendSosNotification = functions
+    .runWith({timeoutSeconds: 60, memory: '256MB'})
+    .https
+    .onCall(async (data, context) => {
+      try {
+        // Authentication kontrolü (Firebase Auth gerekli)
+        if (!context.auth) {
+          throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+        }
+        
+        // Free kullanıcılar için bildirim gönder (veritabanına kaydedilmeden)
+        const { userName, phone, message, latitude, longitude, userId, isPremium } = data;
+
+        if (isPremium) {
+          // Premium kullanıcılar için bu function kullanılmamalı (onSosCallCreated trigger kullanılır)
+          throw new functions.https.HttpsError('invalid-argument', 'Premium users should use Firestore trigger');
+        }
+
+        console.log(`[sendSosNotification] Processing free user SOS from ${userName}`);
+
+        // 30 km yakındaki kullanıcıları bul ve bildirim gönder
+        await sendSosNotificationsToNearbyUsers({
+          userName,
+          phone,
+          message,
+          latitude,
+          longitude,
+          userId,
+        });
+
+        return { success: true };
+      } catch (error) {
+        console.error('[sendSosNotification] Error:', error);
+        throw new functions.https.HttpsError('internal', 'Failed to send SOS notification');
+      }
+    });
+
+/**
+ * SOS bildirimi gönderme helper fonksiyonu
+ */
+async function sendSosNotificationsToNearbyUsers({ userName, phone, message, latitude, longitude, userId }) {
+  // 30 km yakındaki kullanıcıları bul
+  // Bounding box hesapla
+  const kmPerDegree = 111.0;
+  const radiusKm = 30.0;
+  const latDelta = radiusKm / kmPerDegree;
+  const lngDelta = radiusKm / (kmPerDegree * Math.abs(latitude / 90.0));
+
+  const minLat = latitude - latDelta;
+  const maxLat = latitude + latDelta;
+  const minLng = longitude - lngDelta;
+  const maxLng = longitude + lngDelta;
+
+  // Aktif alert subscription'ları getir
+  const subscriptionsSnapshot = await firestore
+      .collection('alert_subscriptions')
+      .where('criteria.isActive', '==', true)
+      .get();
+
+  if (subscriptionsSnapshot.empty) {
+    console.log(`[sendSosNotificationsToNearbyUsers] No active subscriptions found`);
+    return;
+  }
+
+  const messages = [];
+  const haversine = (lat1, lon1, lat2, lon2) => {
+    const toRad = (value) => (value * Math.PI) / 180;
+    const earthRadius = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) *
+        Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) *
+        Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return earthRadius * c;
+  };
+
+  // Her subscription için mesafe kontrolü yap
+  subscriptionsSnapshot.forEach((doc) => {
+    const data = doc.data();
+    const token = doc.id;
+    const locations = data.locations || [];
+
+    // Kullanıcının aktif konumlarını kontrol et
+    for (const location of locations) {
+      const locLat = Number(location.lat ?? 0);
+      const locLng = Number(location.lng ?? 0);
+
+      // Bounding box kontrolü (hızlı)
+      if (locLat < minLat || locLat > maxLat || locLng < minLng || locLng > maxLng) {
+        continue;
+      }
+
+      // Tam mesafe kontrolü
+      const distance = haversine(latitude, longitude, locLat, locLng);
+      if (distance <= radiusKm) {
+        messages.push({
+          token,
+          notification: {
+            title: 'Yakınızda Yardım Bekleyen Biri Var',
+            body: `${userName} yardım istiyor (${distance.toFixed(1)} km)`,
+          },
+          data: {
+            type: 'sos_alert',
+            userName: userName,
+            phone: phone,
+            message: message || '',
+            latitude: latitude.toString(),
+            longitude: longitude.toString(),
+            distanceKm: distance.toFixed(1),
+            userId: userId,
+            isPremium: 'false',
+          },
+          android: {
+            priority: 'high',
+          },
+          apns: {
+            payload: {
+              aps: {
+                contentAvailable: true,
+                alert: {
+                  title: 'Yakınızda Yardım Bekleyen Biri Var',
+                  body: `${userName} yardım istiyor (${distance.toFixed(1)} km)`,
+                },
+                sound: 'default',
+                badge: 1,
+              },
+            },
+          },
+        });
+        break; // Bir konum eşleşti, diğerlerini kontrol etme
+      }
+    }
+  });
+
+  // Bildirimleri gönder
+  if (messages.length > 0) {
+    // Batch gönder (100'lük gruplar)
+    while (messages.length) {
+      const batch = messages.splice(0, 100);
+      try {
+        await admin.messaging().sendEach(batch);
+        console.log(`[sendSosNotificationsToNearbyUsers] Successfully sent ${batch.length} SOS notifications`);
+      } catch (error) {
+        console.error(`[sendSosNotificationsToNearbyUsers] Error sending batch:`, error);
+      }
+    }
+  } else {
+    console.log(`[sendSosNotificationsToNearbyUsers] No nearby users found`);
+  }
+}
+
+/**
+ * SOS çağrısı oluşturulduğunda 30 km yakındakilere bildirim gönder
+ * Firestore trigger: sos_calls collection'ına yeni document eklendiğinde
+ * NOT: Sadece premium kullanıcılar için (free kullanıcılar veritabanına kaydedilmez)
+ */
+exports.onSosCallCreated = functions
+    .runWith({timeoutSeconds: 60, memory: '256MB'})
+    .firestore
+    .document('sos_calls/{callId}')
+    .onCreate(async (snap, context) => {
+      try {
+        const sosCall = snap.data();
+        const callId = context.params.callId;
+
+        // Sadece aktif SOS çağrıları için bildirim gönder
+        if (sosCall.status !== 'active') {
+          console.log(`[onSosCallCreated] Skipping non-active SOS call ${callId}`);
+          return null;
+        }
+
+        const callLat = sosCall.location.latitude;
+        const callLng = sosCall.location.longitude;
+        const callUserName = sosCall.userName || 'Birisi';
+        const callUserId = sosCall.userId || '';
+        const callPhone = sosCall.phone || '';
+        const callMessage = sosCall.message || '';
+
+        console.log(`[onSosCallCreated] Processing new SOS call ${callId} from ${callUserName}`);
+
+        // Helper fonksiyonu kullan (premium kullanıcılar için)
+        await sendSosNotificationsToNearbyUsers({
+          userName: callUserName,
+          phone: callPhone,
+          message: callMessage,
+          latitude: callLat,
+          longitude: callLng,
+          userId: callUserId,
+        });
+
+        return null;
+      } catch (error) {
+        console.error(`[onSosCallCreated] Error:`, error);
+        return null;
+      }
+    });
+
+/**
+ * CRITICAL: Eski depremleri otomatik temizle
+ * Her 5 dakikada bir çalışır, 30 dakikadan eski depremleri siler
+ * Bu sayede Firestore'da sadece son 30 dakika içindeki depremler kalır
+ * 
+ * NOT: occurredAt field'ı hem Timestamp hem string formatında olabilir (eski veriler)
+ * Bu fonksiyon her iki formatı da destekler
+ */
+exports.cleanupOldEarthquakes = functions
+    .runWith({timeoutSeconds: 300, memory: '512MB'})
+    .pubsub
+    .schedule('every 5 minutes')
+    .onRun(async () => {
+      try {
+        console.log('[cleanupOldEarthquakes] Starting cleanup at', new Date().toISOString());
+        
+        const now = new Date();
+        const cutoffTime = new Date(now.getTime() - 30 * 60 * 1000); // 30 dakika önce
+        const cutoffTimeISO = cutoffTime.toISOString();
+        
+        console.log(`[cleanupOldEarthquakes] Deleting earthquakes older than ${cutoffTimeISO}`);
+        
+        // Tüm depremleri çek ve client-side'da filtrele (string ve Timestamp formatlarını desteklemek için)
+        let totalDeleted = 0;
+        let hasMore = true;
+        let lastDoc = null;
+        
+        while (hasMore) {
+          let query = firestore.collection('earthquakes').limit(500);
+          
+          if (lastDoc) {
+            query = query.startAfter(lastDoc);
+          }
+          
+          const snapshot = await query.get();
+          
+          if (snapshot.empty) {
+            hasMore = false;
+            break;
+          }
+          
+          // Client-side filtreleme: hem Timestamp hem string formatını kontrol et
+          const batch = firestore.batch();
+          let batchCount = 0;
+          
+          snapshot.docs.forEach(doc => {
+            const data = doc.data();
+            const occurredAt = data.occurredAt;
+            
+            let quakeTime = null;
+            
+            // Timestamp formatı
+            if (occurredAt && occurredAt.toDate) {
+              quakeTime = occurredAt.toDate();
+            }
+            // String formatı (ISO 8601)
+            else if (typeof occurredAt === 'string') {
+              quakeTime = new Date(occurredAt);
+            }
+            // Timestamp object (admin.firestore.Timestamp)
+            else if (occurredAt && occurredAt.seconds) {
+              quakeTime = new Date(occurredAt.seconds * 1000);
+            }
+            
+            // Tarih parse edilemediyse veya 30 dakikadan eskiyse sil
+            if (!quakeTime || isNaN(quakeTime.getTime()) || quakeTime < cutoffTime) {
+              batch.delete(doc.ref);
+              batchCount++;
+            }
+          });
+          
+          if (batchCount > 0) {
+            await batch.commit();
+            totalDeleted += batchCount;
+            console.log(`[cleanupOldEarthquakes] Deleted ${batchCount} old earthquakes (total: ${totalDeleted})`);
+          }
+          
+          // Sonraki batch için
+          if (snapshot.docs.length < 500) {
+            hasMore = false;
+          } else {
+            lastDoc = snapshot.docs[snapshot.docs.length - 1];
+          }
+        }
+        
+        if (totalDeleted > 0) {
+          console.log(`[cleanupOldEarthquakes] Successfully deleted ${totalDeleted} old earthquakes`);
+        } else {
+          console.log('[cleanupOldEarthquakes] No old earthquakes to delete');
+        }
+        
+        return null;
+      } catch (error) {
+        console.error('[cleanupOldEarthquakes] Error:', error);
+        console.error('[cleanupOldEarthquakes] Stack:', error.stack);
+        return null;
+      }
+    });
+
+/**
+ * ONE-TIME: Mevcut eski depremleri temizle
+ * Sadece bir kez çalıştırılmalı (manuel olarak)
+ * 30 dakikadan eski TÜM depremleri siler
+ * 
+ * NOT: occurredAt field'ı hem Timestamp hem string formatında olabilir (eski veriler)
+ * Bu fonksiyon her iki formatı da destekler
+ * 
+ * Kullanım: https://YOUR_REGION-YOUR_PROJECT.cloudfunctions.net/cleanupAllOldEarthquakes?token=YOUR_SECRET_TOKEN
+ * GÜVENLİK: Admin-only, secret token gerekli
+ */
+exports.cleanupAllOldEarthquakes = functions
+    .runWith({timeoutSeconds: 540, memory: '1GB'}) // 9 dakika timeout, daha fazla memory
+    .https
+    .onRequest(async (req, res) => {
+      try {
+        // Rate limiting
+        const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+        if (!checkRateLimit(clientIp)) {
+          res.status(429).json({
+            success: false,
+            error: 'Rate limit exceeded. Please try again later.',
+          });
+          return;
+        }
+        
+        // Admin authentication
+        await requireAdminAuth(req);
+        
+        console.log('[cleanupAllOldEarthquakes] Starting full cleanup at', new Date().toISOString());
+        
+        const now = new Date();
+        const cutoffTime = new Date(now.getTime() - 30 * 60 * 1000); // 30 dakika önce
+        const cutoffTimeISO = cutoffTime.toISOString();
+        
+        console.log(`[cleanupAllOldEarthquakes] Deleting ALL earthquakes older than ${cutoffTimeISO}`);
+        
+        let totalDeleted = 0;
+        let hasMore = true;
+        let lastDoc = null;
+        
+        // Tüm depremleri çek ve client-side'da filtrele (string ve Timestamp formatlarını desteklemek için)
+        while (hasMore) {
+          let query = firestore.collection('earthquakes').limit(500);
+          
+          if (lastDoc) {
+            query = query.startAfter(lastDoc);
+          }
+          
+          const snapshot = await query.get();
+          
+          if (snapshot.empty) {
+            hasMore = false;
+            break;
+          }
+          
+          console.log(`[cleanupAllOldEarthquakes] Checking ${snapshot.size} earthquakes...`);
+          
+          // Client-side filtreleme: hem Timestamp hem string formatını kontrol et
+          const batch = firestore.batch();
+          let batchCount = 0;
+          
+          snapshot.docs.forEach(doc => {
+            const data = doc.data();
+            const occurredAt = data.occurredAt;
+            
+            let quakeTime = null;
+            
+            // Timestamp formatı
+            if (occurredAt && occurredAt.toDate) {
+              quakeTime = occurredAt.toDate();
+            }
+            // String formatı (ISO 8601)
+            else if (typeof occurredAt === 'string') {
+              quakeTime = new Date(occurredAt);
+            }
+            // Timestamp object (admin.firestore.Timestamp)
+            else if (occurredAt && occurredAt.seconds) {
+              quakeTime = new Date(occurredAt.seconds * 1000);
+            }
+            
+            // Tarih parse edilemediyse veya 30 dakikadan eskiyse sil
+            if (!quakeTime || isNaN(quakeTime.getTime()) || quakeTime < cutoffTime) {
+              batch.delete(doc.ref);
+              batchCount++;
+            }
+          });
+          
+          if (batchCount > 0) {
+            await batch.commit();
+            totalDeleted += batchCount;
+            console.log(`[cleanupAllOldEarthquakes] Deleted ${batchCount} old earthquakes (total: ${totalDeleted})`);
+          }
+          
+          // Sonraki batch için
+          if (snapshot.docs.length < 500) {
+            hasMore = false;
+          } else {
+            lastDoc = snapshot.docs[snapshot.docs.length - 1];
+          }
+        }
+        
+        console.log(`[cleanupAllOldEarthquakes] Successfully deleted ${totalDeleted} old earthquakes`);
+        
+        res.status(200).json({
+          success: true,
+          deleted: totalDeleted,
+          message: `Successfully deleted ${totalDeleted} old earthquakes`,
+        });
+      } catch (error) {
+        console.error('[cleanupAllOldEarthquakes] Error:', error);
+        console.error('[cleanupAllOldEarthquakes] Stack:', error.stack);
+        res.status(500).json({
+          success: false,
+          error: error.message,
+        });
+      }
+    });
+

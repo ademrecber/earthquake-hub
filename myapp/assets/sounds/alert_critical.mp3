@@ -1,0 +1,4 @@
+# Critical Alert Sound Placeholder
+# This file represents a critical earthquake alert sound
+# In production, this would be replaced with an actual MP3 file
+# For now, the app will handle missing audio gracefully
