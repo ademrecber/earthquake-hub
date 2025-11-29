@@ -48,3 +48,7 @@ app.*.map.json
 .env
 .env.local
 .env.*.local
+
+# Node modules (çok büyük, npm install ile yüklenir)
+node_modules/
+package-lock.json
