@@ -52,3 +52,11 @@ app.*.map.json
 # Node modules (çok büyük, npm install ile yüklenir)
 node_modules/
 package-lock.json
+
+# Firebase Service Account JSON (GÜVENLİK - ASLA COMMIT ETMEYİN!)
+*.json
+!package.json
+!pubspec.yaml
+!tsconfig.json
+!**/package.json
+!**/tsconfig.json
