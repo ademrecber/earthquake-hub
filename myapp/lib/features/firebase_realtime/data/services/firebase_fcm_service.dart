@@ -47,14 +47,9 @@ class FirebaseFCMService {
         }
       }
       
-      // Subscribe to default topics
-      try {
-        await _subscribeToDefaultTopics();
-      } catch (e) {
-        if (kDebugMode) {
-          print('❌ FCM topics error: $e');
-        }
-      }
+      // DISABLED: Topic subscription kaldırıldı - Sadece PostGIS kullanıyoruz
+      // Topic yöntemi kullanıcı kriterlerine göre filtreleme yapamaz (magnitude, mesafe)
+      // PostGIS sorgusu hem mesafe hem kullanıcı kriterlerini (min_magnitude) kontrol eder
       
       if (kDebugMode) {
         print('🔥 Firebase FCM Service initialized');
@@ -248,54 +243,9 @@ class FirebaseFCMService {
     await NotificationEngine.instance.initialize();
   }
 
-  /// Subscribe to default topics
-  Future<void> _subscribeToDefaultTopics() async {
-    try {
-      // Subscribe to Turkey earthquakes
-      try {
-        await _messaging.subscribeToTopic('earthquakes_turkey');
-      } catch (e) {
-        if (kDebugMode) {
-          print('❌ Error subscribing to earthquakes_turkey: $e');
-        }
-      }
-      
-      // Subscribe to high magnitude earthquakes globally
-      try {
-        await _messaging.subscribeToTopic('earthquakes_high_magnitude');
-      } catch (e) {
-        if (kDebugMode) {
-          print('❌ Error subscribing to earthquakes_high_magnitude: $e');
-        }
-      }
-      
-      if (kDebugMode) {
-        print('📡 Subscribed to default FCM topics');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('❌ Error subscribing to topics: $e');
-      }
-    }
-  }
-
-  /// Subscribe to location-based topics
-  Future<void> subscribeToLocationTopics(List<String> locations) async {
-    try {
-      for (final location in locations) {
-        final topic = 'earthquakes_${location.toLowerCase().replaceAll(' ', '_')}';
-        await _messaging.subscribeToTopic(topic);
-        
-        if (kDebugMode) {
-          print('📡 Subscribed to topic: $topic');
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        print('❌ Error subscribing to location topics: $e');
-      }
-    }
-  }
+  // DISABLED: Topic subscription kaldırıldı
+  // Artık sadece PostGIS sorgusu kullanılıyor - kullanıcı kriterlerine göre filtreleme yapıyor
+  // Topic yöntemi kullanıcının min_magnitude ve max_distance_km ayarlarını kontrol edemez
 
   /// Get current FCM token
   String? get currentToken => _currentToken;

@@ -1,4 +1,5 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
+// DISABLED: Firestore - Supabase'e geçiş yaptık, maliyet azaltma
+// import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
 import 'domain/repositories/group_repository.dart';
@@ -17,10 +18,10 @@ import '../../core/services/service_locator.dart';
 final groupSystemLocator = sl;
 
 Future<void> setupGroupSystemModule() async {
-  // Repository
+  // Repository - Supabase kullanıyor (Firestore kaldırıldı)
   groupSystemLocator.registerLazySingleton<GroupRepository>(
     () => GroupRepositoryImpl(
-      firestore: FirebaseFirestore.instance,
+      // firestore: FirebaseFirestore.instance, // DISABLED
       prefs: groupSystemLocator(),
     ),
   );
@@ -35,7 +36,7 @@ Future<void> setupGroupSystemModule() async {
   groupSystemLocator.registerLazySingleton<GroupNotificationService>(
     () => GroupNotificationService(
       repository: groupSystemLocator(),
-      firestore: FirebaseFirestore.instance,
+      // firestore: FirebaseFirestore.instance, // DISABLED - Supabase kullanıyoruz
       messaging: FirebaseMessaging.instance,
     ),
   );

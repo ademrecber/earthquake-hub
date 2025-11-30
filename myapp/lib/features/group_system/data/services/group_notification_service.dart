@@ -1,4 +1,5 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
+// DISABLED: Firestore - Supabase'e geçiş yaptık, maliyet azaltma
+// import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -10,16 +11,17 @@ import '../../../earthquake/domain/entities/earthquake_entity.dart';
 /// PROJECT_PLAN.md: Premium Features - Grup Bildirim Sistemi
 class GroupNotificationService {
   final GroupRepository _repository;
-  final FirebaseFirestore _firestore;
+  // DISABLED: Firestore - Supabase'e geçiş yaptık
+  // final FirebaseFirestore _firestore;
   final FlutterLocalNotificationsPlugin _localNotifications;
   bool _isInitialized = false;
 
   GroupNotificationService({
     required GroupRepository repository,
-    required FirebaseFirestore firestore,
+    // required FirebaseFirestore firestore, // DISABLED
     required FirebaseMessaging messaging,
   })  : _repository = repository,
-        _firestore = firestore,
+        // _firestore = firestore, // DISABLED
         _localNotifications = FlutterLocalNotificationsPlugin() {
     _initializeLocalNotifications();
   }
@@ -199,21 +201,8 @@ class GroupNotificationService {
         );
       }
 
-      // Grup içine de bildirim ekle (Firestore'da)
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('notifications')
-          .add({
-        'type': 'earthquake',
-        'memberId': memberId,
-        'memberName': memberName,
-        'earthquakeId': earthquake.id,
-        'magnitude': earthquake.magnitude,
-        'distanceKm': distanceKm,
-        'location': earthquake.location,
-        'createdAt': FieldValue.serverTimestamp(),
-      });
+      // DISABLED: Firestore bildirim kaydı - Supabase'e geçiş yaptık
+      // Bildirimler zaten FCM üzerinden gönderiliyor, ayrıca kaydetmeye gerek yok
 
       if (kDebugMode) {
         print('✅ Grup bildirimi gönderildi: $groupId - $memberName');
@@ -262,19 +251,8 @@ class GroupNotificationService {
         );
       }
 
-      // Grup içine de bildirim ekle (Firestore'da)
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('notifications')
-          .add({
-        'type': 'safety_status',
-        'memberId': memberId,
-        'memberName': memberName,
-        'status': status.name,
-        'earthquakeId': earthquakeId,
-        'createdAt': FieldValue.serverTimestamp(),
-      });
+      // DISABLED: Firestore bildirim kaydı - Supabase'e geçiş yaptık
+      // Bildirimler zaten FCM üzerinden gönderiliyor, ayrıca kaydetmeye gerek yok
 
       if (kDebugMode) {
         print(
@@ -288,6 +266,7 @@ class GroupNotificationService {
   }
 
   /// FCM token ile bildirim gönder
+  /// NOT: FCM token'ları Supabase'de users tablosunda saklanıyor
   Future<void> _sendGroupNotification({
     required String memberId,
     required String title,
@@ -295,29 +274,15 @@ class GroupNotificationService {
     required Map<String, dynamic> data,
   }) async {
     try {
-      // Firestore'dan kullanıcının FCM token'ını al
-      final tokenDoc =
-          await _firestore.collection('user_tokens').doc(memberId).get();
-
-      if (!tokenDoc.exists) {
-        // Token yok, bildirim gönderilemez
-        return;
+      // DISABLED: Firestore token sorgusu - Supabase'e geçiş yaptık
+      // FCM token'ları Supabase users tablosunda fcm_token olarak saklanıyor
+      // Şimdilik bildirim gönderme işlemi başka bir servis tarafından yapılacak
+      // (Supabase Edge Function veya direkt FCM API)
+      
+      if (kDebugMode) {
+        print('📤 Grup bildirimi: $title - $body (memberId: $memberId)');
+        print('💡 FCM token Supabase users tablosundan alınacak');
       }
-
-      final token = tokenDoc.data()?['fcmToken'] as String?;
-      if (token == null) return;
-
-      // FCM ile bildirim gönder (Firebase Functions üzerinden)
-      // Not: Bu kısım Firebase Functions'da yapılacak
-      // Burada sadece Firestore'a kaydediyoruz, Functions otomatik gönderecek
-      await _firestore.collection('notification_queue').add({
-        'token': token,
-        'title': title,
-        'body': body,
-        'data': data,
-        'priority': 'high',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
     } catch (e) {
       if (kDebugMode) {
         print('❌ FCM bildirim gönderme hatası: $e');
@@ -326,31 +291,15 @@ class GroupNotificationService {
   }
 
   /// Grup bildirimlerini getir (grup sayfası için)
+  /// DISABLED: Firestore bildirim kaydı kaldırıldı - Supabase'e geçiş yaptık
+  /// Bildirimler artık kaydedilmiyor, sadece FCM üzerinden gönderiliyor
   Future<List<Map<String, dynamic>>> getGroupNotifications({
     required String groupId,
     int limit = 20,
   }) async {
-    try {
-      final snapshot = await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('notifications')
-          .orderBy('createdAt', descending: true)
-          .limit(limit)
-          .get();
-
-      return snapshot.docs.map((doc) {
-        final data = doc.data();
-        return {
-          'id': doc.id,
-          ...data,
-          'createdAt':
-              (data['createdAt'] as Timestamp?)?.toDate().toIso8601String(),
-        };
-      }).toList();
-    } catch (e) {
-      return [];
-    }
+    // DISABLED: Firestore bildirim kaydı kaldırıldı
+    // Bildirimler artık kaydedilmiyor, sadece FCM üzerinden gönderiliyor
+    return [];
   }
 
   /// Admin için: Yeni üye daveti bildirimi

@@ -28,7 +28,19 @@ class LocationRemoteDataSourceImpl implements LocationRemoteDataSource {
       throw Exception('Location permissions are permanently denied');
     }
 
-    Position position = await Geolocator.getCurrentPosition();
+    // Timeout ve cancel desteği ile konum al
+    // Hot reload sırasında işlem iptal edilebilir
+    Position position = await Geolocator.getCurrentPosition(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        timeLimit: Duration(seconds: 10), // 10 saniye timeout
+      ),
+    ).timeout(
+      const Duration(seconds: 15), // Ekstra timeout güvenliği
+      onTimeout: () {
+        throw Exception('Location request timed out');
+      },
+    );
 
     // Get city name from coordinates
     String? cityName;

@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
+import '../../../../core/services/supabase_service.dart';
 
 /// FCM Debug Widget
 /// 
@@ -39,14 +39,15 @@ class _FCMDebugWidgetState extends State<FCMDebugWidget> {
       final savedToken = prefs.getString('fcm_token');
       setState(() => _savedToken = savedToken);
 
-      // Check if token is registered in Firestore
+      // Check if token is registered in Supabase
       if (currentToken != null) {
         try {
-          final doc = await FirebaseFirestore.instance
-              .collection('alert_subscriptions')
-              .doc(currentToken)
-              .get();
-          setState(() => _isRegistered = doc.exists);
+          final response = await SupabaseService.instance.client
+              .from('users')
+              .select()
+              .eq('fcm_token', currentToken)
+              .maybeSingle();
+          setState(() => _isRegistered = response != null);
         } catch (e) {
           setState(() => _isRegistered = false);
         }
@@ -75,26 +76,31 @@ class _FCMDebugWidgetState extends State<FCMDebugWidget> {
         final address = prefs.getString('user_address') ?? 'Mevcut Konum';
 
         if (lat != null && lng != null) {
-          await FirebaseFirestore.instance
-              .collection('alert_subscriptions')
-              .doc(newToken)
-              .set({
-            'token': newToken,
-            'criteria': {
-              'isActive': true,
-              'minMagnitude': 3.0,
-              'maxDistanceKm': 100.0,
-            },
-            'locations': [
-              {'name': address, 'lat': lat, 'lng': lng}
-            ],
-            'updatedAt': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true));
+          // Supabase'e kaydet
+          final point = 'POINT($lng $lat)';
+          await SupabaseService.instance.client
+              .from('users')
+              .upsert({
+                'fcm_token': newToken,
+                'location': point,
+                'min_magnitude': 3.0,
+                'max_distance_km': 100.0,
+                'is_active': true,
+                'locations': [
+                  {'name': address, 'lat': lat, 'lng': lng}
+                ],
+                'criteria': {
+                  'isActive': true,
+                  'minMagnitude': 3.0,
+                  'maxDistanceKm': 100.0,
+                },
+                'updated_at': DateTime.now().toIso8601String(),
+              }, onConflict: 'fcm_token');
 
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                content: Text('FCM token yenilendi ve Firebase\'e kaydedildi'),
+                content: Text('FCM token yenilendi ve Supabase\'e kaydedildi'),
                 backgroundColor: Colors.green,
               ),
             );
@@ -166,13 +172,13 @@ class _FCMDebugWidgetState extends State<FCMDebugWidget> {
             
             const SizedBox(height: 8),
             
-            // Firebase Registration Status
+            // Supabase Registration Status
             _buildStatusRow(
-              'Firebase\'de Kayıtlı',
+              'Supabase\'de Kayıtlı',
               _isRegistered ? '✅ Evet' : '❌ Hayır',
               _isRegistered 
-                ? 'Token Firebase\'de kayıtlı' 
-                : 'Token Firebase\'de kayıtlı DEĞİL!',
+                ? 'Token Supabase\'de kayıtlı' 
+                : 'Token Supabase\'de kayıtlı DEĞİL!',
             ),
             
             const SizedBox(height: 16),
@@ -240,7 +246,7 @@ class _FCMDebugWidgetState extends State<FCMDebugWidget> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Token Firebase\'de kayıtlı değil! "Force Sync" butonuna tıklayın.',
+                        'Token Supabase\'de kayıtlı değil! "Force Sync" butonuna tıklayın.',
                         style: TextStyle(
                           color: Colors.red[900],
                           fontSize: 12,

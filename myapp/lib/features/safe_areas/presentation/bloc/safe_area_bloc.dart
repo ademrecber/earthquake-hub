@@ -1,5 +1,6 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:equatable/equatable.dart';
+import 'package:flutter/foundation.dart';
 import '../../domain/entities/safe_area_entity.dart';
 import '../../domain/repositories/safe_area_repository.dart';
 
@@ -102,6 +103,10 @@ class SafeAreaBloc extends Bloc<SafeAreaEvent, SafeAreaState> {
     LoadNearbySafeAreas event,
     Emitter<SafeAreaState> emit,
   ) async {
+    if (kDebugMode) {
+      debugPrint('🔄 [SafeAreaBloc] LoadNearbySafeAreas event: lat=${event.latitude}, lng=${event.longitude}, radius=${event.radiusKm}');
+    }
+    
     emit(SafeAreaLoading());
 
     try {
@@ -111,8 +116,16 @@ class SafeAreaBloc extends Bloc<SafeAreaEvent, SafeAreaState> {
         radiusKm: event.radiusKm,
       );
 
+      if (kDebugMode) {
+        debugPrint('✅ [SafeAreaBloc] ${safeAreas.length} güvenli alan bulundu, SafeAreaLoaded emit ediliyor');
+      }
+
       emit(SafeAreaLoaded(safeAreas));
-    } catch (e) {
+    } catch (e, stackTrace) {
+      if (kDebugMode) {
+        debugPrint('❌ [SafeAreaBloc] Hata: $e');
+        debugPrint('📚 Stack trace: $stackTrace');
+      }
       emit(SafeAreaError('Güvenli alanlar yüklenirken hata oluştu: $e'));
     }
   }

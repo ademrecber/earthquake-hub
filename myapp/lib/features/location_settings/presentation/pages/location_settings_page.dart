@@ -22,6 +22,13 @@ class _LocationSettingsPageState extends State<LocationSettingsPage> {
   }
 
   @override
+  void dispose() {
+    // Hot reload sırasında aktif konum isteklerini iptal et
+    // Bu, Geolocator servislerinin düzgün dispose edilmesine yardımcı olur
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(

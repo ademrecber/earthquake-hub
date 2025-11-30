@@ -68,13 +68,23 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
         _locationData = locationData;
       });
 
+      // Konum varsa yakındaki depremleri yükle
       if (locationData?.hasLocation == true &&
           locationData?.userLat != null &&
           locationData?.userLng != null) {
-        _loadNearbyEarthquakes(
+        // Yakındaki depremleri yükle
+        await _loadNearbyEarthquakes(
           locationData!.userLat!,
           locationData.userLng!,
         );
+      } else {
+        // Konum yoksa yakındaki depremleri temizle
+        if (mounted) {
+          setState(() {
+            _nearbyEarthquakes = [];
+            _isLoadingEarthquakes = false;
+          });
+        }
       }
     }
   }
@@ -133,7 +143,16 @@ class _UserDashboardPageState extends State<UserDashboardPage> {
                   userLat: _locationData?.userLat,
                   userLng: _locationData?.userLng,
                   lastUpdated: _locationData?.lastUpdated,
-                  onLocationChanged: _checkUserLocation,
+                  onLocationChanged: () async {
+                    // Konum değiştiğinde hem konum hem de yakındaki depremleri yeniden yükle
+                    await _checkUserLocation();
+                    if (_locationData?.userLat != null && _locationData?.userLng != null) {
+                      _loadNearbyEarthquakes(
+                        _locationData!.userLat!,
+                        _locationData!.userLng!,
+                      );
+                    }
+                  },
                   onManageLocations: _navigateToLocationManagement,
                 ),
                 DashboardEmergencySection(

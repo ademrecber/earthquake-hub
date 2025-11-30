@@ -6,6 +6,10 @@ import '../../core/services/service_locator.dart';
 import 'data/datasources/safe_area_google_places_datasource.dart';
 import 'data/datasources/safe_area_openstreetmap_datasource.dart';
 import 'data/datasources/safe_area_local_datasource.dart';
+import 'data/providers/openstreetmap_safe_area_provider.dart';
+import 'data/providers/google_places_safe_area_provider.dart';
+import 'domain/providers/safe_area_provider.dart';
+import 'core/safe_area_config.dart';
 import 'data/repositories/safe_area_repository_impl.dart';
 import 'domain/repositories/safe_area_repository.dart';
 import 'presentation/bloc/safe_area_bloc.dart';
@@ -21,7 +25,7 @@ Future<void> setupSafeAreasModule() async {
     safeAreasLocator.unregister<SafeAreaBloc>();
   }
 
-  // DataSources
+  // DataSources (Provider'lar için gerekli)
   safeAreasLocator.registerLazySingleton<SafeAreaGooglePlacesDataSource>(
     () => SafeAreaGooglePlacesDataSourceImpl(dio: sl<Dio>()),
   );
@@ -36,11 +40,33 @@ Future<void> setupSafeAreasModule() async {
     ),
   );
 
-  // Repository
+  // MODÜLER: Provider'ları config'den oluştur
+  final providers = <SafeAreaProvider>[];
+
+  // OpenStreetMap Provider (ücretsiz - varsayılan aktif)
+  if (SafeAreaConfig.useOpenStreetMap) {
+    providers.add(
+      OpenStreetMapSafeAreaProvider(
+        dataSource: sl<SafeAreaOpenStreetMapDataSource>(),
+        enabled: true,
+      ),
+    );
+  }
+
+  // Google Places Provider (ücretli - varsayılan kapalı)
+  if (SafeAreaConfig.useGooglePlaces) {
+    providers.add(
+      GooglePlacesSafeAreaProvider(
+        dataSource: sl<SafeAreaGooglePlacesDataSource>(),
+        enabled: true,
+      ),
+    );
+  }
+
+  // Repository - Provider listesini alır
   safeAreasLocator.registerLazySingleton<SafeAreaRepository>(
     () => SafeAreaRepositoryImpl(
-      googlePlacesDataSource: sl<SafeAreaGooglePlacesDataSource>(),
-      openStreetMapDataSource: sl<SafeAreaOpenStreetMapDataSource>(),
+      providers: providers,
       localDataSource: sl<SafeAreaLocalDataSource>(),
     ),
   );

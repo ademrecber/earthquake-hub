@@ -158,6 +158,19 @@ class MultiLocationService {
     final activeLocation = await _repository.getActiveLocation();
     if (activeLocation != null) {
       await _updateMainUserLocation(activeLocation);
+      
+      // CRITICAL: Aktif konum değiştiğinde timestamp'i güncelle
+      // Böylece dashboard konum değişikliğini algılayabilir
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(
+          'location_updated_at', DateTime.now().millisecondsSinceEpoch);
+      
+      // CRITICAL: Konum değiştiğinde Firebase'e sync et
+      try {
+        await AlertSubscriptionSyncService.instance.syncFromDevice();
+      } catch (_) {
+        // Sync hatası - kritik değil
+      }
     }
   }
 

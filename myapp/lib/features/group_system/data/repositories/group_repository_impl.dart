@@ -1,8 +1,10 @@
 import 'dart:convert';
-import 'package:cloud_firestore/cloud_firestore.dart';
+// DISABLED: Firestore - Supabase'e geçiş yaptık, maliyet azaltma
+// import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/foundation.dart';
 import 'package:crypto/crypto.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../domain/entities/family_group.dart';
 import '../../domain/entities/group_invite_request.dart';
@@ -10,12 +12,13 @@ import '../../domain/entities/safety_status_record.dart';
 import '../../domain/entities/group_qr_code.dart';
 import '../../domain/entities/group_join_permissions.dart';
 import '../../domain/repositories/group_repository.dart';
+import '../../../../core/services/supabase_service.dart';
 
-/// Group Repository Implementation - Firestore + Local Cache
-/// PRIMARY: Firestore (real-time sync)
+/// Group Repository Implementation - Supabase + Local Cache
+/// PRIMARY: Supabase (PostgreSQL + PostGIS)
 /// FALLBACK: Local cache (offline support)
 class GroupRepositoryImpl implements GroupRepository {
-  final FirebaseFirestore _firestore;
+  final SupabaseClient _supabase;
   final SharedPreferences _prefs;
   
   static const String _localGroupsKey = 'local_groups_cache';
@@ -23,9 +26,9 @@ class GroupRepositoryImpl implements GroupRepository {
   static const String _localSafetyKey = 'local_safety_cache';
 
   GroupRepositoryImpl({
-    required FirebaseFirestore firestore,
+    SupabaseClient? supabase,
     required SharedPreferences prefs,
-  })  : _firestore = firestore,
+  })  : _supabase = supabase ?? SupabaseService.instance.client,
         _prefs = prefs;
 
   // ==================== GRUP İŞLEMLERİ ====================
@@ -61,17 +64,29 @@ class GroupRepositoryImpl implements GroupRepository {
         settings: settings,
       );
 
-      // Member IDs array oluştur (Firestore query için)
-      final memberIds = group.members.map((m) => m.id).toList();
+      // Supabase'e grup kaydet
+      await _supabase.from('family_groups').insert({
+        'id': groupId,
+        'name': name,
+        'description': description,
+        'admin_id': adminId,
+        'is_active': true,
+        'is_archived': false,
+        'settings': settings.toJson(),
+        'created_at': now.toIso8601String(),
+        'updated_at': now.toIso8601String(),
+      });
       
-      // Firestore'a kaydet
-      await _firestore.collection('family_groups').doc(groupId).set({
-        ...group.toJson(),
-        'memberIds': memberIds, // Firestore query için ek array
-        'createdAt': Timestamp.fromDate(now),
-        'updatedAt': FieldValue.serverTimestamp(),
-        'isArchived': false,
-        'premiumExpiryDate': null,
+      // Admin üyeyi ekle
+      await _supabase.from('group_members').insert({
+        'group_id': groupId,
+        'user_id': adminId,
+        'name': adminName,
+        'role': 'admin',
+        'is_active': true,
+        'safety_status': 'safe',
+        'created_at': now.toIso8601String(),
+        'updated_at': now.toIso8601String(),
       });
 
       // Local cache'e kaydet
@@ -93,20 +108,41 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<FamilyGroup?> getGroupById(String groupId) async {
     try {
-      // Önce Firestore'dan dene
-      final doc = await _firestore.collection('family_groups').doc(groupId).get();
-      if (doc.exists) {
-        return _mapFirestoreToGroup(doc.data()!, doc.id);
+      // Supabase'den grup ve üyelerini çek
+      final groupData = await _supabase
+          .from('family_groups')
+          .select()
+          .eq('id', groupId)
+          .maybeSingle();
+      
+      if (groupData == null) {
+        // Fallback: Local cache
+        final localGroups = await _getGroupsFromLocalCache();
+        try {
+          return localGroups.firstWhere((g) => g.id == groupId);
+        } catch (_) {
+          return null;
+        }
       }
-
+      
+      // Üyeleri çek
+      final membersData = await _supabase
+          .from('group_members')
+          .select()
+          .eq('group_id', groupId);
+      
+      return _mapSupabaseToGroup(groupData, membersData);
+    } catch (e) {
+      if (kDebugMode) {
+        print('⚠️ getGroupById hatası: $e');
+      }
       // Fallback: Local cache
       final localGroups = await _getGroupsFromLocalCache();
-      return localGroups.firstWhere(
-        (g) => g.id == groupId,
-        orElse: () => throw Exception('Group not found'),
-      );
-    } catch (e) {
-      return null;
+      try {
+        return localGroups.firstWhere((g) => g.id == groupId);
+      } catch (_) {
+        return null;
+      }
     }
   }
 
@@ -118,23 +154,45 @@ class GroupRepositoryImpl implements GroupRepository {
         return [];
       }
       
-      // Firestore'dan kullanıcının gruplarını çek
-      // memberIds array'i kullanarak query yap (nested array query çalışmaz)
-      final snapshot = await _firestore
-          .collection('family_groups')
-          .where('memberIds', arrayContains: userId)
-          .where('isArchived', isEqualTo: false)
-          .get();
-
-      if (snapshot.docs.isNotEmpty) {
-        return snapshot.docs
-            .map((doc) => _mapFirestoreToGroup(doc.data(), doc.id))
-            .toList();
+      // Supabase'den kullanıcının üye olduğu grupları çek
+      final membersData = await _supabase
+          .from('group_members')
+          .select('group_id')
+          .eq('user_id', userId)
+          .eq('is_active', true);
+      
+      if (membersData.isEmpty) {
+        // Fallback: Local cache
+        final localGroups = await _getGroupsFromLocalCache();
+        return localGroups.where((g) => g.members.any((m) => m.id == userId)).toList();
       }
-
-      // Fallback: Local cache
-      final localGroups = await _getGroupsFromLocalCache();
-      return localGroups.where((g) => g.members.any((m) => m.id == userId)).toList();
+      
+      final groupIds = (membersData as List).map((m) => m['group_id'] as String).toSet().toList();
+      
+      // Grupları çek (Supabase'de inFilter kullanılır)
+      var query = _supabase
+          .from('family_groups')
+          .select()
+          .eq('is_archived', false);
+      
+      // groupIds listesi için filtreleme (Supabase'de inFilter)
+      if (groupIds.isNotEmpty) {
+        query = query.inFilter('id', groupIds);
+      }
+      
+      final groupsData = await query;
+      
+      // Her grup için üyeleri çek
+      final groups = <FamilyGroup>[];
+      for (final groupData in groupsData) {
+        final members = await _supabase
+            .from('group_members')
+            .select()
+            .eq('group_id', groupData['id']);
+        groups.add(_mapSupabaseToGroup(groupData, members));
+      }
+      
+      return groups;
     } catch (e) {
       // Hata durumunda local cache'den döndür
       if (kDebugMode) {
@@ -148,15 +206,22 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<List<FamilyGroup>> getAllGroups() async {
     try {
-      final snapshot = await _firestore
-          .collection('family_groups')
-          .where('isArchived', isEqualTo: false)
-          .get();
+      // Supabase'den tüm aktif grupları çek
+      final groupsData = await _supabase
+          .from('family_groups')
+          .select()
+          .eq('is_archived', false);
 
-      if (snapshot.docs.isNotEmpty) {
-        return snapshot.docs
-            .map((doc) => _mapFirestoreToGroup(doc.data(), doc.id))
-            .toList();
+      if (groupsData.isNotEmpty) {
+        final groups = <FamilyGroup>[];
+        for (final groupData in groupsData) {
+          final members = await _supabase
+              .from('group_members')
+              .select()
+              .eq('group_id', groupData['id']);
+          groups.add(_mapSupabaseToGroup(groupData, members));
+        }
+        return groups;
       }
 
       return await _getGroupsFromLocalCache();
@@ -168,19 +233,64 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<bool> updateGroup(FamilyGroup group) async {
     try {
-      // Member IDs array oluştur (Firestore query için)
-      final memberIds = group.members.map((m) => m.id).toList();
-      
-      await _firestore.collection('family_groups').doc(group.id).update({
-        ...group.toJson(),
-        'memberIds': memberIds, // Firestore query için ek array
-        'updatedAt': FieldValue.serverTimestamp(),
-      });
+      // Supabase'de grup bilgilerini güncelle
+      await _supabase
+          .from('family_groups')
+          .update({
+            'name': group.name,
+            'description': group.description,
+            'admin_id': group.adminId,
+            'is_active': group.isActive,
+            'settings': group.settings.toJson(),
+            'updated_at': DateTime.now().toIso8601String(),
+          })
+          .eq('id', group.id);
+
+      // Üyeleri güncelle (tüm üyeleri sil ve yeniden ekle)
+      await _supabase
+          .from('group_members')
+          .delete()
+          .eq('group_id', group.id);
+
+      // Üyeleri ekle
+      for (final member in group.members) {
+        await _supabase.from('group_members').insert({
+          'group_id': group.id,
+          'user_id': member.id,
+          'name': member.name,
+          'email': member.email,
+          'role': member.role == MemberRole.admin ? 'admin' : 'member',
+          'is_active': member.isActive,
+          'safety_status': _safetyStatusToString(member.safetyStatus),
+          'latitude': member.latitude,
+          'longitude': member.longitude,
+          'address': member.address,
+          'group_location_id': member.groupLocationId,
+          'last_seen': member.lastSeen?.toIso8601String(),
+          'updated_at': DateTime.now().toIso8601String(),
+        });
+      }
 
       await _saveGroupToLocalCache(group);
       return true;
     } catch (e) {
+      if (kDebugMode) {
+        print('❌ updateGroup hatası: $e');
+      }
       return false;
+    }
+  }
+
+  String _safetyStatusToString(SafetyStatus status) {
+    switch (status) {
+      case SafetyStatus.safe:
+        return 'safe';
+      case SafetyStatus.needHelp:
+        return 'needHelp';
+      case SafetyStatus.offline:
+        return 'offline';
+      default:
+        return 'unknown';
     }
   }
 
@@ -192,10 +302,18 @@ class GroupRepositoryImpl implements GroupRepository {
         return false; // Sadece admin silebilir
       }
 
-      await _firestore.collection('family_groups').doc(groupId).delete();
+      // Supabase'de grup silme (CASCADE ile üyeler de silinir)
+      await _supabase
+          .from('family_groups')
+          .delete()
+          .eq('id', groupId);
+      
       await _removeGroupFromLocalCache(groupId);
       return true;
     } catch (e) {
+      if (kDebugMode) {
+        print('❌ deleteGroup hatası: $e');
+      }
       return false;
     }
   }
@@ -392,17 +510,20 @@ class GroupRepositoryImpl implements GroupRepository {
         securityToken: securityToken,
       );
 
-      // Firestore'a kaydet
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('qr_codes')
-          .doc('current')
-          .set({
-        ...qrCode.toJson(),
-        'createdAt': Timestamp.fromDate(now),
-        'expiryDate': Timestamp.fromDate(expiryDate),
-      });
+      // Supabase'e kaydet (upsert - varsa güncelle, yoksa ekle)
+      await _supabase
+          .from('group_qr_codes')
+          .upsert({
+            'group_id': groupId,
+            'group_name': group.name,
+            'owner_name': group.members.firstWhere((m) => m.id == adminId).name,
+            'owner_id': adminId,
+            'member_count': group.memberCount,
+            'security_token': securityToken,
+            'created_at': now.toIso8601String(),
+            'expiry_date': expiryDate.toIso8601String(),
+            'is_active': true,
+          }, onConflict: 'group_id');
 
       return qrCode;
     } catch (e) {
@@ -413,17 +534,16 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<GroupQRCode?> getCurrentQRCode(String groupId) async {
     try {
-      final doc = await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('qr_codes')
-          .doc('current')
-          .get();
+      final data = await _supabase
+          .from('group_qr_codes')
+          .select()
+          .eq('group_id', groupId)
+          .eq('is_active', true)
+          .maybeSingle();
 
-      if (!doc.exists) return null;
+      if (data == null) return null;
 
-      final data = doc.data()!;
-      final expiryDate = (data['expiryDate'] as Timestamp).toDate();
+      final expiryDate = DateTime.parse(data['expiry_date'] as String);
 
       // QR kod geçersizse yeni oluştur
       if (expiryDate.isBefore(DateTime.now())) {
@@ -431,9 +551,15 @@ class GroupRepositoryImpl implements GroupRepository {
       }
 
       return GroupQRCode.fromJson({
-        ...data,
-        'expiryDate': expiryDate.toIso8601String(),
-        'createdAt': (data['createdAt'] as Timestamp).toDate().toIso8601String(),
+        'id': data['id'],
+        'groupId': data['group_id'],
+        'groupName': data['group_name'],
+        'ownerName': data['owner_name'],
+        'ownerId': data['owner_id'],
+        'memberCount': data['member_count'],
+        'securityToken': data['security_token'],
+        'createdAt': data['created_at'],
+        'expiryDate': data['expiry_date'],
       });
     } catch (e) {
       return null;
@@ -448,12 +574,10 @@ class GroupRepositoryImpl implements GroupRepository {
         return false;
       }
 
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('qr_codes')
-          .doc('current')
-          .delete();
+      await _supabase
+          .from('group_qr_codes')
+          .update({'is_active': false})
+          .eq('group_id', groupId);
 
       return true;
     } catch (e) {
@@ -484,16 +608,18 @@ class GroupRepositoryImpl implements GroupRepository {
         status: RequestStatus.pending,
       );
 
-      // Firestore'a kaydet
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('invite_requests')
-          .doc(requestId)
-          .set({
-        ...request.toJson(),
-        'requestedAt': Timestamp.fromDate(now),
-      });
+      // Supabase'e kaydet
+      await _supabase
+          .from('group_invite_requests')
+          .insert({
+            'id': requestId,
+            'group_id': groupId,
+            'user_id': userId,
+            'user_name': userName,
+            'permissions': permissions.toJson(),
+            'status': 'pending',
+            'requested_at': now.toIso8601String(),
+          });
 
       // Local cache'e kaydet
       await _saveInviteToLocalCache(request);
@@ -531,18 +657,23 @@ class GroupRepositoryImpl implements GroupRepository {
         return [];
       }
 
-      final snapshot = await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('invite_requests')
-          .where('status', isEqualTo: 'pending')
-          .get();
+      final data = await _supabase
+          .from('group_invite_requests')
+          .select()
+          .eq('group_id', groupId)
+          .eq('status', 'pending');
 
-      return snapshot.docs.map((doc) {
-        final data = doc.data();
+      return (data as List).map((item) {
         return GroupInviteRequest.fromJson({
-          ...data,
-          'requestedAt': (data['requestedAt'] as Timestamp).toDate().toIso8601String(),
+          'id': item['id'],
+          'groupId': item['group_id'],
+          'userId': item['user_id'],
+          'userName': item['user_name'],
+          'permissions': item['permissions'],
+          'status': item['status'],
+          'requestedAt': item['requested_at'],
+          'respondedAt': item['responded_at'],
+          'adminResponse': item['admin_response'],
         });
       }).toList();
     } catch (e) {
@@ -557,43 +688,38 @@ class GroupRepositoryImpl implements GroupRepository {
   }) async {
     try {
       // Request'i bul
-      final groups = await getAllGroups();
-      GroupInviteRequest? request;
-      String? groupId;
+      final requestData = await _supabase
+          .from('group_invite_requests')
+          .select()
+          .eq('id', requestId)
+          .maybeSingle();
 
-      for (final group in groups) {
-        if (group.adminId != adminId) continue;
+      if (requestData == null) return false;
 
-        final snapshot = await _firestore
-            .collection('family_groups')
-            .doc(group.id)
-            .collection('invite_requests')
-            .doc(requestId)
-            .get();
+      final groupId = requestData['group_id'] as String;
+      final group = await getGroupById(groupId);
+      if (group == null || group.adminId != adminId) return false;
 
-        if (snapshot.exists) {
-          final data = snapshot.data()!;
-          request = GroupInviteRequest.fromJson({
-            ...data,
-            'requestedAt': (data['requestedAt'] as Timestamp).toDate().toIso8601String(),
-          });
-          groupId = group.id;
-          break;
-        }
-      }
-
-      if (request == null || groupId == null) return false;
+      final request = GroupInviteRequest.fromJson({
+        'id': requestData['id'],
+        'groupId': requestData['group_id'],
+        'userId': requestData['user_id'],
+        'userName': requestData['user_name'],
+        'permissions': requestData['permissions'],
+        'status': requestData['status'],
+        'requestedAt': requestData['requested_at'],
+        'respondedAt': requestData['responded_at'],
+        'adminResponse': requestData['admin_response'],
+      });
 
       // Request'i onayla
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('invite_requests')
-          .doc(requestId)
+      await _supabase
+          .from('group_invite_requests')
           .update({
-        'status': 'approved',
-        'respondedAt': FieldValue.serverTimestamp(),
-      });
+            'status': 'approved',
+            'responded_at': DateTime.now().toIso8601String(),
+          })
+          .eq('id', requestId);
 
       // Üyeyi gruba ekle
       final member = GroupMember(
@@ -618,27 +744,28 @@ class GroupRepositoryImpl implements GroupRepository {
   }) async {
     try {
       // Request'i bul ve reddet
-      final groups = await getAllGroups();
-      for (final group in groups) {
-        if (group.adminId != adminId) continue;
+      final requestData = await _supabase
+          .from('group_invite_requests')
+          .select()
+          .eq('id', requestId)
+          .maybeSingle();
 
-        final doc = await _firestore
-            .collection('family_groups')
-            .doc(group.id)
-            .collection('invite_requests')
-            .doc(requestId)
-            .get();
+      if (requestData == null) return false;
 
-        if (doc.exists) {
-          await doc.reference.update({
+      final groupId = requestData['group_id'] as String;
+      final group = await getGroupById(groupId);
+      if (group == null || group.adminId != adminId) return false;
+
+      await _supabase
+          .from('group_invite_requests')
+          .update({
             'status': 'rejected',
-            'respondedAt': FieldValue.serverTimestamp(),
-            'adminResponse': reason,
-          });
-          return true;
-        }
-      }
-      return false;
+            'responded_at': DateTime.now().toIso8601String(),
+            'admin_response': reason,
+          })
+          .eq('id', requestId);
+      
+      return true;
     } catch (e) {
       return false;
     }
@@ -674,16 +801,21 @@ class GroupRepositoryImpl implements GroupRepository {
         earthquakeId: earthquakeId,
       );
 
-      // Firestore'a kaydet
-      await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('safety_records')
-          .doc(recordId)
-          .set({
-        ...record.toJson(),
-        'reportedAt': Timestamp.fromDate(now),
-      });
+      // Supabase'e kaydet
+      await _supabase
+          .from('safety_status_records')
+          .insert({
+            'id': recordId,
+            'group_id': groupId,
+            'member_id': memberId,
+            'member_name': memberName,
+            'status': _safetyStatusToString(status),
+            'earthquake_id': earthquakeId,
+            'latitude': latitude,
+            'longitude': longitude,
+            'address': address,
+            'reported_at': now.toIso8601String(),
+          });
 
       // Local cache'e kaydet
       await _saveSafetyRecordToLocalCache(record);
@@ -704,19 +836,25 @@ class GroupRepositoryImpl implements GroupRepository {
   }) async {
     try {
       final cutoffDate = DateTime.now().subtract(Duration(days: days));
-      final snapshot = await _firestore
-          .collection('family_groups')
-          .doc(groupId)
-          .collection('safety_records')
-          .where('reportedAt', isGreaterThan: Timestamp.fromDate(cutoffDate))
-          .orderBy('reportedAt', descending: true)
-          .get();
+      final data = await _supabase
+          .from('safety_status_records')
+          .select()
+          .eq('group_id', groupId)
+          .gte('reported_at', cutoffDate.toIso8601String())
+          .order('reported_at', ascending: false);
 
-      return snapshot.docs.map((doc) {
-        final data = doc.data();
+      return (data as List).map((item) {
         return SafetyStatusRecord.fromJson({
-          ...data,
-          'reportedAt': (data['reportedAt'] as Timestamp).toDate().toIso8601String(),
+          'id': item['id'],
+          'groupId': item['group_id'],
+          'memberId': item['member_id'],
+          'memberName': item['member_name'],
+          'status': item['status'],
+          'earthquakeId': item['earthquake_id'],
+          'latitude': item['latitude'],
+          'longitude': item['longitude'],
+          'address': item['address'],
+          'reportedAt': item['reported_at'],
         });
       }).toList();
     } catch (e) {
@@ -745,18 +883,12 @@ class GroupRepositoryImpl implements GroupRepository {
       final groups = await getAllGroups();
 
       for (final group in groups) {
-        final snapshot = await _firestore
-            .collection('family_groups')
-            .doc(group.id)
-            .collection('safety_records')
-            .where('reportedAt', isLessThan: Timestamp.fromDate(cutoffDate))
-            .get();
-
-        final batch = _firestore.batch();
-        for (final doc in snapshot.docs) {
-          batch.delete(doc.reference);
-        }
-        await batch.commit();
+        // Supabase'de eski kayıtları sil
+        await _supabase
+            .from('safety_status_records')
+            .delete()
+            .eq('group_id', group.id)
+            .lt('reported_at', cutoffDate.toIso8601String());
       }
 
       return true;
@@ -770,10 +902,13 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<bool> archiveGroupForPremiumExpiry(String groupId) async {
     try {
-      await _firestore.collection('family_groups').doc(groupId).update({
-        'isArchived': true,
-        'archivedAt': FieldValue.serverTimestamp(),
-      });
+      await _supabase
+          .from('family_groups')
+          .update({
+            'is_archived': true,
+            'archived_at': DateTime.now().toIso8601String(),
+          })
+          .eq('id', groupId);
       return true;
     } catch (e) {
       return false;
@@ -783,10 +918,13 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<bool> restoreGroupFromArchive(String groupId) async {
     try {
-      await _firestore.collection('family_groups').doc(groupId).update({
-        'isArchived': false,
-        'archivedAt': null,
-      });
+      await _supabase
+          .from('family_groups')
+          .update({
+            'is_archived': false,
+            'archived_at': null,
+          })
+          .eq('id', groupId);
       return true;
     } catch (e) {
       return false;
@@ -796,15 +934,21 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<List<FamilyGroup>> getArchivedGroups(String adminId) async {
     try {
-      final snapshot = await _firestore
-          .collection('family_groups')
-          .where('adminId', isEqualTo: adminId)
-          .where('isArchived', isEqualTo: true)
-          .get();
+      final groupsData = await _supabase
+          .from('family_groups')
+          .select()
+          .eq('admin_id', adminId)
+          .eq('is_archived', true);
 
-      return snapshot.docs
-          .map((doc) => _mapFirestoreToGroup(doc.data(), doc.id))
-          .toList();
+      final groups = <FamilyGroup>[];
+      for (final groupData in groupsData) {
+        final members = await _supabase
+            .from('group_members')
+            .select()
+            .eq('group_id', groupData['id']);
+        groups.add(_mapSupabaseToGroup(groupData, members));
+      }
+      return groups;
     } catch (e) {
       return [];
     }
@@ -812,41 +956,36 @@ class GroupRepositoryImpl implements GroupRepository {
 
   // ==================== HELPER METHODS ====================
 
-  FamilyGroup _mapFirestoreToGroup(Map<String, dynamic> data, String docId) {
-    // Members listesini parse et, Timestamp'leri String'e dönüştür
-    final members = (data['members'] as List?)
-            ?.map((m) {
-              final memberMap = Map<String, dynamic>.from(m as Map<String, dynamic>);
-              // lastSeen Timestamp ise String'e dönüştür
-              if (memberMap['lastSeen'] is Timestamp) {
-                memberMap['lastSeen'] = (memberMap['lastSeen'] as Timestamp).toDate().toIso8601String();
-              }
-              return GroupMember.fromJson(memberMap);
-            })
-            .toList() ??
-        [];
+  /// Supabase'den gelen veriyi FamilyGroup'a çevir
+  FamilyGroup _mapSupabaseToGroup(Map<String, dynamic> groupData, List<dynamic> membersData) {
+    // Üyeleri parse et
+    final members = membersData
+        .map((m) {
+          final memberMap = Map<String, dynamic>.from(m as Map<String, dynamic>);
+          return GroupMember(
+            id: memberMap['user_id'] as String,
+            name: memberMap['name'] as String,
+            email: memberMap['email'] as String?,
+            latitude: (memberMap['latitude'] as num?)?.toDouble(),
+            longitude: (memberMap['longitude'] as num?)?.toDouble(),
+            address: memberMap['address'] as String?,
+            lastSeen: memberMap['last_seen'] != null 
+                ? DateTime.parse(memberMap['last_seen'].toString())
+                : null,
+            isActive: memberMap['is_active'] as bool? ?? true,
+            role: memberMap['role'] == 'admin' ? MemberRole.admin : MemberRole.member,
+            safetyStatus: _parseSafetyStatus(memberMap['safety_status'] as String?),
+            groupLocationId: memberMap['group_location_id'] as String?,
+          );
+        })
+        .toList();
 
-    // createdAt alanını parse et (Timestamp veya String olabilir)
-    DateTime createdAt;
-    if (data['createdAt'] is Timestamp) {
-      createdAt = (data['createdAt'] as Timestamp).toDate();
-    } else if (data['createdAt'] is String) {
-      try {
-        createdAt = DateTime.parse(data['createdAt'] as String);
-      } catch (e) {
-        createdAt = DateTime.now();
-      }
-    } else {
-      createdAt = DateTime.now();
-    }
-
-    // settings alanını parse et
+    // Settings parse et
     GroupSettings settings;
     try {
-      if (data['settings'] is Map<String, dynamic>) {
-        settings = GroupSettings.fromJson(data['settings'] as Map<String, dynamic>);
+      if (groupData['settings'] is Map<String, dynamic>) {
+        settings = GroupSettings.fromJson(groupData['settings'] as Map<String, dynamic>);
       } else {
-        // Varsayılan ayarlar
         settings = const GroupSettings(
           locationSharingEnabled: true,
           earthquakeAlertsEnabled: true,
@@ -856,7 +995,6 @@ class GroupRepositoryImpl implements GroupRepository {
         );
       }
     } catch (e) {
-      // Hata durumunda varsayılan ayarlar
       settings = const GroupSettings(
         locationSharingEnabled: true,
         earthquakeAlertsEnabled: true,
@@ -867,16 +1005,32 @@ class GroupRepositoryImpl implements GroupRepository {
     }
 
     return FamilyGroup(
-      id: docId,
-      name: data['name'] ?? '',
-      description: data['description'] ?? '',
-      adminId: data['adminId'] ?? '',
+      id: groupData['id'] as String,
+      name: groupData['name'] as String,
+      description: groupData['description'] as String? ?? '',
+      adminId: groupData['admin_id'] as String,
       members: members,
-      createdAt: createdAt,
-      isActive: data['isActive'] ?? true,
+      createdAt: DateTime.parse(groupData['created_at'] as String),
+      isActive: groupData['is_active'] as bool? ?? true,
       settings: settings,
     );
   }
+
+  SafetyStatus _parseSafetyStatus(String? status) {
+    switch (status) {
+      case 'safe':
+        return SafetyStatus.safe;
+      case 'needHelp':
+        return SafetyStatus.needHelp;
+      case 'offline':
+        return SafetyStatus.offline;
+      default:
+        return SafetyStatus.unknown;
+    }
+  }
+
+  // DISABLED: _mapFirestoreToGroup - Artık kullanılmıyor (Supabase'e geçiş yaptık)
+  // Local cache'den gelen veriler zaten FamilyGroup.fromJson() ile parse ediliyor
 
   String _generateRandomId() {
     return DateTime.now().millisecondsSinceEpoch.toString().substring(7);

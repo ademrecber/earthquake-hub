@@ -1,7 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'dart:async';
 import '../../presentation/controllers/full_screen_alert_controller.dart';
-import 'firestore_history_sync_service.dart';
 
 /// App Lifecycle Monitor - Uygulama durumuna göre monitoring yönetir
 /// Firebase FCM tüm durumlarda çalışıyor, sadece pending alert'leri yönetiyoruz
@@ -56,26 +55,14 @@ class AppLifecycleMonitor {
     // Sadece pending alert'leri göster
     FullScreenAlertController.instance.onAppResumed();
     
-    // CRITICAL: Uygulama açıldığında geçmiş depremleri sync et
-    // Ve periyodik olarak yeni depremleri çek (5 dakikada bir)
-    await FirestoreHistorySyncService.instance.syncLatest();
-    _startHistorySyncTimer();
+    // DISABLED: FirestoreHistorySyncService kaldırıldı - Supabase'e geçiş yaptık
+    // Geçmiş depremler artık API'den çekiliyor, ayrıca sync'e gerek yok
+    // _startHistorySyncTimer(); // Timer kaldırıldı
   }
   
-  /// Periyodik olarak Firestore'dan yeni depremleri çek
-  void _startHistorySyncTimer() {
-    _historySyncTimer?.cancel();
-    _historySyncTimer = Timer.periodic(
-      const Duration(minutes: 5), // 5 dakikada bir geçmiş depremleri sync et
-      (timer) async {
-        try {
-          await FirestoreHistorySyncService.instance.syncLatest();
-        } catch (_) {
-          // Sync hatası - kritik değil
-        }
-      },
-    );
-  }
+  // DISABLED: FirestoreHistorySyncService kaldırıldı
+  // Geçmiş depremler artık API'den çekiliyor
+  // void _startHistorySyncTimer() { ... }
 
   /// Uygulama arkaplanda olduğunda
   Future<void> _onAppPaused() async {

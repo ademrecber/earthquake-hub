@@ -66,6 +66,45 @@ class EarthquakeModel extends EarthquakeEntity {
     );
   }
 
+  /// EMSC API - USGS ile aynı GeoJSON formatını kullanır
+  factory EarthquakeModel.fromEmscJson(Map<String, dynamic> json) {
+    final properties = json['properties'] ?? {};
+    final geometry = json['geometry'] ?? {};
+    final coordinates = geometry['coordinates'] ?? [];
+    
+    // EMSC API'sinde location bilgisi farklı field'larda olabilir
+    final location = properties['flynn_region']?.toString() ?? 
+                    properties['title']?.toString() ?? 
+                    properties['place']?.toString() ?? 
+                    '';
+    
+    return EarthquakeModel(
+      id: json['id']?.toString() ?? '',
+      magnitude: double.tryParse(properties['mag']?.toString() ?? '0') ?? 0.0,
+      location: location,
+      dateTime: TimeUtils.parseTimestamp(properties['time']),
+      latitude: double.tryParse(coordinates.length > 1 ? coordinates[1]?.toString() ?? '0' : '0') ?? 0.0,
+      longitude: double.tryParse(coordinates.isNotEmpty ? coordinates[0]?.toString() ?? '0' : '0') ?? 0.0,
+      depth: double.tryParse(coordinates.length > 2 ? coordinates[2]?.toString() ?? '0' : '0') ?? 0.0,
+      source: 'EMSC',
+    );
+  }
+
+  /// Entity'den Model'e çevir (Firestore kaldırıldı, API'den gelen entity'ler için)
+  factory EarthquakeModel.fromEntity(EarthquakeEntity entity) {
+    return EarthquakeModel(
+      id: entity.id,
+      magnitude: entity.magnitude,
+      location: entity.location,
+      dateTime: entity.dateTime,
+      latitude: entity.latitude,
+      longitude: entity.longitude,
+      depth: entity.depth,
+      source: entity.source,
+      distance: entity.distance,
+    );
+  }
+
   EarthquakeModel copyWith({
     String? id,
     double? magnitude,

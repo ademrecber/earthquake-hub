@@ -15,7 +15,8 @@ import 'features/settings/settings_injection.dart';
 import 'features/settings/presentation/bloc/settings_bloc.dart';
 import 'features/earthquake_alert/data/services/app_lifecycle_monitor.dart';
 import 'features/earthquake_alert/data/services/background_alert_service.dart';
-import 'features/earthquake_alert/data/services/firestore_history_sync_service.dart';
+// DISABLED: FirestoreHistorySyncService - Supabase'e geçiş yaptık
+// import 'features/earthquake_alert/data/services/firestore_history_sync_service.dart';
 import 'features/firebase_realtime/data/services/firebase_fcm_service.dart';
 import 'features/earthquake_alert/presentation/controllers/full_screen_alert_controller.dart';
 import 'features/notifications/core/notification_engine.dart';
@@ -145,14 +146,14 @@ Future<void> _initializeBackgroundServices() async {
       // Premium feature service initialization failed - continue anyway
     }
 
-    try {
-      // Firestore history sync (non-critical, can run in background)
-      await FirestoreHistorySyncService.instance.syncLatest();
-    } catch (e) {
-      if (kDebugMode) {
-        print('FirestoreHistorySyncService sync failed: $e');
-      }
-    }
+    // DISABLED: Firestore history sync - Supabase'e geçiş yaptık, Firestore maliyet oluşturuyor
+    // try {
+    //   await FirestoreHistorySyncService.instance.syncLatest();
+    // } catch (e) {
+    //   if (kDebugMode) {
+    //     print('FirestoreHistorySyncService sync failed: $e');
+    //   }
+    // }
 
     // DEPREM UYARI SİSTEMİ - ERKEN UYARI SİSTEMİ:
     // 1. BİRİNCİL: Firebase FCM (10-15 saniye) - Sunucu tarafı push notification

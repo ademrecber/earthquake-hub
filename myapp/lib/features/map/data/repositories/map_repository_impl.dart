@@ -1,15 +1,17 @@
 import 'dart:math';
-import 'package:cloud_firestore/cloud_firestore.dart';
+// DISABLED: Firestore - Supabase'e geçiş yaptık, maliyet azaltma
+// import 'package:cloud_firestore/cloud_firestore.dart';
 import '../../domain/entities/map_marker_entity.dart';
 import '../../domain/repositories/map_repository.dart';
 import '../../../earthquake/data/models/earthquake_model.dart';
+import '../../../earthquake/domain/repositories/earthquake_repository.dart';
 import '../models/map_marker_model.dart';
 
 class MapRepositoryImpl implements MapRepository {
-  final FirebaseFirestore _firestore;
+  final EarthquakeRepository _earthquakeRepository;
 
-  MapRepositoryImpl({FirebaseFirestore? firestore})
-      : _firestore = firestore ?? FirebaseFirestore.instance;
+  MapRepositoryImpl({required EarthquakeRepository earthquakeRepository})
+      : _earthquakeRepository = earthquakeRepository;
 
   @override
   Future<List<MapMarkerEntity>> getEarthquakeMarkers({
@@ -20,44 +22,28 @@ class MapRepositoryImpl implements MapRepository {
     double? radiusKm,
   }) async {
     try {
-      // OPTIMIZE: Firestore'dan oku (tek kaynak, cache'li)
-      // API çağrısı yapma - Firestore zaten güncel (Cloud Functions yazıyor)
-      // NOT: Index gerektirmemek için sadece orderBy kullan, magnitude filtresini client-side yap
-      Query query = _firestore
-          .collection('earthquakes')
-          .orderBy('occurredAt', descending: true)
-          .limit(100);
-
-      final snapshot = await query.get();
-
-      final earthquakes = snapshot.docs.map((doc) {
-        final data = doc.data() as Map<String, dynamic>?;
-        if (data == null) {
-          return EarthquakeModel(
-            id: doc.id,
-            magnitude: 0.0,
-            location: 'Bilinmeyen',
-            dateTime: DateTime.now(),
-            latitude: 0.0,
-            longitude: 0.0,
-            depth: 0.0,
-            source: 'AFAD',
-          );
-        }
-        return EarthquakeModel(
-          id: data['eventId']?.toString() ?? doc.id,
-          magnitude: (data['magnitude'] as num?)?.toDouble() ?? 0.0,
-          location: data['location']?.toString() ?? 'Bilinmeyen',
-          dateTime: (data['occurredAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
-          latitude: (data['latitude'] as num?)?.toDouble() ?? 0.0,
-          longitude: (data['longitude'] as num?)?.toDouble() ?? 0.0,
-          depth: (data['depth'] as num?)?.toDouble() ?? 0.0,
-          source: data['source']?.toString() ?? 'AFAD',
+      // DISABLED: Firestore kaldırıldı - Supabase'e geçiş yaptık
+      // Artık EarthquakeRepository'den veri çekiyoruz (API'den)
+      
+      // Eğer kullanıcı konumu verilmişse, konum bazlı sorgu yap
+      List<EarthquakeModel> earthquakes;
+      if (userLatitude != null && userLongitude != null && radiusKm != null) {
+        final entities = await _earthquakeRepository.getEarthquakesByLocation(
+          latitude: userLatitude,
+          longitude: userLongitude,
+          radiusKm: radiusKm,
+          minMagnitude: minMagnitude,
         );
-      })
-      .where((eq) => eq.magnitude > 0)
-      .where((eq) => minMagnitude == null || eq.magnitude >= minMagnitude) // Client-side magnitude filtresi
-      .toList();
+        earthquakes = entities.map((e) => EarthquakeModel.fromEntity(e)).toList();
+      } else {
+        // Genel sorgu
+        final entities = await _earthquakeRepository.getEarthquakes(
+          minMagnitude: minMagnitude,
+          limit: 100,
+          country: country,
+        );
+        earthquakes = entities.map((e) => EarthquakeModel.fromEntity(e)).toList();
+      }
 
       List<MapMarkerModel> markers = earthquakes
           .map((earthquake) => MapMarkerModel.fromEarthquakeModel(earthquake))

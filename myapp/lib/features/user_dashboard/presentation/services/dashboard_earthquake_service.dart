@@ -1,7 +1,9 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 import '../../../earthquake/data/models/earthquake_model.dart';
 import '../../../enhanced_distance/data/services/distance_calculation_service.dart';
 import '../../../enhanced_distance/domain/entities/nearby_earthquake_entity.dart';
+import '../../../earthquake/domain/repositories/earthquake_repository.dart';
+import '../../../../core/services/service_locator.dart';
 
 /// Dashboard deprem veri servisi
 class DashboardEarthquakeService {
@@ -11,41 +13,93 @@ class DashboardEarthquakeService {
     double lng,
   ) async {
     try {
-      // Firestore'dan oku (tek kaynak, cache'li)
-      final firestore = FirebaseFirestore.instance;
-      final snapshot = await firestore
-          .collection('earthquakes')
-          .orderBy('occurredAt', descending: true)
-          .limit(50)
-          .get();
-
-      final earthquakes = snapshot.docs.map((doc) {
-        final data = doc.data();
-        return EarthquakeModel(
-          id: data['eventId']?.toString() ?? doc.id,
-          magnitude: (data['magnitude'] as num?)?.toDouble() ?? 0.0,
-          location: data['location']?.toString() ?? 'Bilinmeyen',
-          dateTime: (data['occurredAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
-          latitude: (data['latitude'] as num?)?.toDouble() ?? 0.0,
-          longitude: (data['longitude'] as num?)?.toDouble() ?? 0.0,
-          depth: (data['depth'] as num?)?.toDouble() ?? 0.0,
-          source: data['source']?.toString() ?? 'AFAD',
+      if (kDebugMode) {
+        debugPrint('🔍 [Dashboard] Yakındaki depremler yükleniyor: lat=$lat, lng=$lng');
+      }
+      
+      // DISABLED: Firestore kaldırıldı - Supabase'e geçiş yaptık
+      // EarthquakeRepository kullanarak API'den veri çek
+      final repository = sl<EarthquakeRepository>();
+      
+      // EMSC kullan (Türkiye için daha hızlı ve güncel)
+      // Konum bazlı sorgu kullan (daha verimli)
+      final earthquakes = await repository.getEarthquakesByLocation(
+        latitude: lat,
+        longitude: lng,
+        radiusKm: 200.0, // 200km yarıçap
+        minMagnitude: 2.0,
+      );
+      
+      // Eğer EMSC'den veri gelmediyse, genel sorgu yap (tüm kaynaklar)
+      if (earthquakes.isEmpty) {
+        if (kDebugMode) {
+          debugPrint('⚠️ [Dashboard] Konum bazlı sorgu boş, genel sorgu deneniyor...');
+        }
+        
+        final allEarthquakes = await repository.getEarthquakes(
+          minMagnitude: 2.0,
+          limit: 100,
         );
-      })
-          .where((eq) => eq.magnitude >= 2.0) // Client-side magnitude filtresi
+        
+        // Client-side mesafe filtreleme
+        final filtered = allEarthquakes.where((eq) {
+          final distance = DistanceCalculationService.calculateDistance(
+            lat, lng, eq.latitude, eq.longitude,
+          );
+          return distance <= 200.0;
+        }).toList();
+        
+        if (kDebugMode) {
+          debugPrint('📊 [Dashboard] Genel sorgudan ${filtered.length} deprem filtrelendi');
+        }
+        
+        final earthquakeModels = filtered
+            .map((entity) => EarthquakeModel.fromEntity(entity))
+            .toList();
+
+        final nearbyEarthquakes =
+            DistanceCalculationService.sortEarthquakesByDistance(
+          earthquakeModels,
+          lat,
+          lng,
+          maxDistanceKm: 200,
+        );
+
+        if (kDebugMode) {
+          debugPrint('✅ [Dashboard] ${nearbyEarthquakes.length} yakındaki deprem filtrelendi (genel sorgu)');
+        }
+
+        return nearbyEarthquakes.take(5).toList();
+      }
+
+      if (kDebugMode) {
+        debugPrint('📊 [Dashboard] ${earthquakes.length} deprem bulundu');
+      }
+
+      final earthquakeModels = earthquakes
+          .map((entity) => EarthquakeModel.fromEntity(entity))
           .toList();
 
       final nearbyEarthquakes =
           DistanceCalculationService.sortEarthquakesByDistance(
-        earthquakes,
+        earthquakeModels,
         lat,
         lng,
         maxDistanceKm: 200,
       );
 
+      if (kDebugMode) {
+        debugPrint('✅ [Dashboard] ${nearbyEarthquakes.length} yakındaki deprem filtrelendi');
+      }
+
       // Limit to 5 nearest earthquakes
       return nearbyEarthquakes.take(5).toList();
-    } catch (e) {
+    } catch (e, stackTrace) {
+      if (kDebugMode) {
+        debugPrint('❌ [Dashboard] Yakındaki depremler yüklenirken hata: $e');
+        debugPrint('📚 Stack trace: $stackTrace');
+      }
+      // Hata durumunda boş liste döndür
       return [];
     }
   }

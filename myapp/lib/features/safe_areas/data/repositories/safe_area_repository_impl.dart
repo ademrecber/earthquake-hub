@@ -1,23 +1,23 @@
+import 'package:flutter/foundation.dart';
 import '../../domain/entities/safe_area_entity.dart';
 import '../../domain/repositories/safe_area_repository.dart';
-import '../datasources/safe_area_google_places_datasource.dart';
-import '../datasources/safe_area_openstreetmap_datasource.dart';
+import '../../domain/providers/safe_area_provider.dart';
+import '../../core/safe_area_config.dart';
 import '../datasources/safe_area_local_datasource.dart';
 
 /// Safe Area Repository Implementation
 /// 
-/// Combines multiple data sources (Google Places, OpenStreetMap, Local Cache)
-/// to provide comprehensive safe area information.
+/// MODÜLER YAPI: Provider'ları config'den alır
+/// İleride Google Maps'i kaldırıp OpenStreetMap'e geçmek isterseniz,
+/// sadece SafeAreaConfig'i değiştirmeniz yeterli - kod değişikliği yok!
 class SafeAreaRepositoryImpl implements SafeAreaRepository {
-  final SafeAreaGooglePlacesDataSource googlePlacesDataSource;
-  final SafeAreaOpenStreetMapDataSource openStreetMapDataSource;
+  final List<SafeAreaProvider> _providers;
   final SafeAreaLocalDataSource localDataSource;
 
   SafeAreaRepositoryImpl({
-    required this.googlePlacesDataSource,
-    required this.openStreetMapDataSource,
+    required List<SafeAreaProvider> providers,
     required this.localDataSource,
-  });
+  }) : _providers = providers;
 
   @override
   Future<List<SafeAreaEntity>> getNearbySafeAreas({
@@ -40,14 +40,22 @@ class SafeAreaRepositoryImpl implements SafeAreaRepository {
       }
 
       // No cache, fetch fresh data
-      return await _fetchAndCacheFreshData(latitude, longitude, radiusKm);
+      final freshAreas = await _fetchAndCacheFreshData(latitude, longitude, radiusKm);
+      
+      // If no fresh data, return empty list (don't show error)
+      return freshAreas;
     } catch (e) {
       // On error, try cache as fallback - limit to 5
-      final cachedAreas = await localDataSource.getCachedSafeAreas(
-        latitude: latitude,
-        longitude: longitude,
-      );
-      return cachedAreas.take(5).toList();
+      try {
+        final cachedAreas = await localDataSource.getCachedSafeAreas(
+          latitude: latitude,
+          longitude: longitude,
+        );
+        return cachedAreas.take(5).toList();
+      } catch (cacheError) {
+        // Both fresh and cache failed - return empty list
+        return [];
+      }
     }
   }
 
@@ -74,49 +82,51 @@ class SafeAreaRepositoryImpl implements SafeAreaRepository {
     double longitude,
     double radiusKm,
   ) async {
+    if (kDebugMode) {
+      debugPrint('🔍 [SafeAreas] Yakındaki güvenli alanlar aranıyor: lat=$latitude, lng=$longitude, radius=$radiusKm km');
+    }
+    
     final List<SafeAreaEntity> allAreas = [];
     final Set<String> seenIds = {}; // Prevent duplicates
 
-    // Define safe area types to search - PARKS, CEMETERIES, and OPEN AREAS!
-    // Park, cemetery = open areas suitable for emergency assembly
-    // Stadium, square, hospital, school = NOT safe areas for earthquake
-    final safeAreaTypes = ['park', 'cemetery'];
-
-    // 1. Fetch from Google Places API (Primary source)
-    try {
-      final googlePlaces = await googlePlacesDataSource.getNearbyPlaces(
-        latitude: latitude,
-        longitude: longitude,
-        types: safeAreaTypes,
-        radiusMeters: (radiusKm * 1000).toInt(),
-      );
-
-      for (final area in googlePlaces) {
-        if (!seenIds.contains(area.id)) {
-          allAreas.add(area);
-          seenIds.add(area.id);
-        }
-      }
-    } catch (e) {
-      // Google Places API failed, continue with other sources
+    // MODÜLER: Tüm aktif provider'ları paralel olarak çağır
+    // Config'den hangi provider'ların aktif olduğu belirlenir
+    if (kDebugMode) {
+      debugPrint('📋 [SafeAreas] ${_providers.length} provider kullanılacak');
+      SafeAreaConfig.printConfig();
     }
 
-    // 2. Fetch from OpenStreetMap (Secondary source - emergency shelters)
-    try {
-      final osmShelters = await openStreetMapDataSource.getEmergencyShelters(
-        latitude: latitude,
-        longitude: longitude,
-        radiusKm: radiusKm,
-      );
+    // Aktif provider'ları paralel olarak çağır
+    final providerFutures = _providers
+        .where((provider) => provider.isEnabled)
+        .map((provider) => provider.getNearbySafeAreas(
+              latitude: latitude,
+              longitude: longitude,
+              radiusKm: radiusKm,
+            ));
 
-      for (final area in osmShelters) {
+    if (providerFutures.isEmpty) {
+      if (kDebugMode) {
+        debugPrint('⚠️ [SafeAreas] Hiç aktif provider yok!');
+      }
+      return [];
+    }
+
+    // Tüm provider'lardan sonuçları al (paralel)
+    final providerResults = await Future.wait(providerFutures);
+
+    // Sonuçları birleştir (duplicate kontrolü ile)
+    for (final areas in providerResults) {
+      for (final area in areas) {
         if (!seenIds.contains(area.id)) {
           allAreas.add(area);
           seenIds.add(area.id);
         }
       }
-    } catch (e) {
-      // OpenStreetMap failed, continue
+    }
+
+    if (kDebugMode) {
+      debugPrint('✅ [SafeAreas] Toplam ${allAreas.length} benzersiz alan bulundu (${providerResults.length} provider\'dan)');
     }
 
     // Sort by distance (nearest first)
@@ -125,12 +135,22 @@ class SafeAreaRepositoryImpl implements SafeAreaRepository {
     // Limit results to 5 nearest safe areas
     final limitedAreas = allAreas.take(5).toList();
 
+    if (kDebugMode) {
+      debugPrint('📊 [SafeAreas] Toplam ${limitedAreas.length} güvenli alan bulundu');
+    }
+
     // Cache only the 5 nearest results (save storage)
-    await localDataSource.cacheSafeAreas(
-      latitude: latitude,
-      longitude: longitude,
-      safeAreas: limitedAreas,
-    );
+    try {
+      await localDataSource.cacheSafeAreas(
+        latitude: latitude,
+        longitude: longitude,
+        safeAreas: limitedAreas,
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('⚠️ [SafeAreas] Cache kaydetme hatası: $e');
+      }
+    }
 
     return limitedAreas;
   }

@@ -57,8 +57,10 @@ dependencies:
   firebase_core: ^4.2.1
   firebase_messaging: ^16.0.4  # Sadece FCM için (Supabase'in push servisi yok)
   firebase_auth: ^6.1.2  # Auth için (henüz Supabase Auth'a geçmedik)
-  cloud_firestore: ^6.1.0  # Diğer özellikler için (henüz Supabase'e geçmedik)
-  cloud_functions: ^6.0.4  # Cloud Functions için
+  # DISABLED: cloud_firestore - Supabase'e geçiş yaptık, maliyet azaltma
+  # cloud_firestore: ^6.1.0
+  # DISABLED: cloud_functions - Kullanılmıyor, maliyet azaltma
+  # cloud_functions: ^6.0.4
   flutter_local_notifications: ^19.5.0
   
   # Supabase (Firebase yerine - maliyet azaltma)

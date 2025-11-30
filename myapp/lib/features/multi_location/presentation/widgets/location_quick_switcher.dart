@@ -119,8 +119,13 @@ class _LocationQuickSwitcherState extends State<LocationQuickSwitcher> {
                     if (selected && !isPrimary) {
                       final messenger = ScaffoldMessenger.of(context);
                       try {
+                        // Aktif konumu değiştir
                         await _service.setActiveLocation(location.id);
-                        _loadLocations();
+                        
+                        // Konumları yeniden yükle (state güncellemesi için)
+                        await _loadLocations();
+                        
+                        // Callback'i çağır (dashboard'ın state'ini güncellemesi için)
                         widget.onLocationChanged?.call();
                       } catch (e) {
                         if (mounted) {

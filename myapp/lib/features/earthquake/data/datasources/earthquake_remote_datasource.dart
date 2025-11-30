@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:http/http.dart' as http;
+import 'package:flutter/foundation.dart';
 import 'dart:convert';
 import '../models/earthquake_model.dart';
 
@@ -20,6 +21,8 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
   static const String kandilliUrl = 'http://www.koeri.boun.edu.tr/api/1/last/30';
   static const String usgsApiUrl =
       'https://earthquake.usgs.gov/fdsnws/event/1/query';
+  static const String emscApiUrl =
+      'https://www.seismicportal.eu/fdsnws/event/1/query';
 
   EarthquakeRemoteDataSourceImpl({required this.dio});
 
@@ -30,22 +33,48 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
     String? country,
     List<String>? networks,
   }) async {
+    if (kDebugMode) {
+      debugPrint('🌍 [EarthquakeDataSource] getEarthquakes çağrıldı: country=$country, networks=$networks, minMag=$minMagnitude, limit=$limit');
+    }
+    
     final List<EarthquakeModel> earthquakes = <EarthquakeModel>[];
 
     // Ülke kodunu API formatına çevir
     final apiCountry = _convertCountryCode(country);
 
+    if (kDebugMode) {
+      debugPrint('🌍 [EarthquakeDataSource] apiCountry: $apiCountry');
+    }
+
     // Kullanıcının seçtiği magnitude değerini koru
     double? adjustedMagnitude = minMagnitude;
 
     // Network filtresi kontrol et
+    // Varsayılan: EMSC (Türkiye için daha hızlı ve güncel)
+    final useEmsc = networks == null || networks.contains('EMSC');
     final useAfad = networks == null || networks.contains('AFAD');
     final useUsgs = networks == null || networks.contains('USGS');
+    
+    if (kDebugMode) {
+      debugPrint('🌍 [EarthquakeDataSource] useEmsc=$useEmsc, useAfad=$useAfad, useUsgs=$useUsgs');
+    }
 
     // Ülkeye göre veri kaynağı seç
     if (apiCountry == null) {
-      // Global seçeneği - sadece USGS kullan
-      if (useUsgs) {
+      // Global seçeneği - USGS veya EMSC kullan
+      if (useEmsc) {
+        try {
+          final emscEarthquakes = await _getEmscEarthquakes(
+            minMagnitude: adjustedMagnitude,
+            limit: limit,
+            country: null, // Tüm dünya
+          );
+          earthquakes.addAll(emscEarthquakes);
+        } catch (e) {
+          // EMSC Global API hatası
+        }
+      }
+      if (useUsgs && earthquakes.isEmpty) {
         try {
           final usgsEarthquakes = await _getUsgsEarthquakes(
             minMagnitude: adjustedMagnitude,
@@ -58,8 +87,34 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
         }
       }
     } else if (apiCountry == 'turkey') {
-      // Türkiye için AFAD (sadece seçiliyse)
-      if (useAfad) {
+      // Türkiye için EMSC (öncelikli - daha hızlı ve güncel)
+      if (useEmsc) {
+        try {
+          if (kDebugMode) {
+            debugPrint('🌍 [EarthquakeDataSource] Türkiye için EMSC çağrılıyor...');
+          }
+          
+          final emscEarthquakes = await _getEmscEarthquakes(
+            minMagnitude: adjustedMagnitude,
+            limit: limit,
+            country: apiCountry,
+          );
+          
+          if (kDebugMode) {
+            debugPrint('✅ [EarthquakeDataSource] EMSC\'den ${emscEarthquakes.length} deprem geldi');
+          }
+          
+          earthquakes.addAll(emscEarthquakes);
+        } catch (e) {
+          if (kDebugMode) {
+            debugPrint('❌ [EarthquakeDataSource] EMSC API hatası: $e');
+          }
+          // EMSC API hatası
+        }
+      }
+      
+      // Türkiye için AFAD (fallback)
+      if (useAfad && earthquakes.length < 10) {
         try {
           final afadEarthquakes = await _getAfadEarthquakes(
             minMagnitude: adjustedMagnitude,
@@ -69,11 +124,9 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
         } catch (e) {
           // AFAD API hatası
         }
-      } else {
-        // AFAD atlandı
       }
 
-      // USGS Türkiye bölgesi (sadece seçiliyse)
+      // USGS Türkiye bölgesi (fallback)
       if (useUsgs && earthquakes.length < 10) {
         try {
           final usgsEarthquakes = await _getUsgsEarthquakes(
@@ -85,8 +138,18 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
         } catch (e) {
           // USGS Turkey API hatası
         }
-      } else if (!useUsgs) {
-        // USGS atlandı
+      }
+    } else if (useEmsc) {
+      // Diğer ülkeler için EMSC (öncelikli)
+      try {
+        final emscEarthquakes = await _getEmscEarthquakes(
+          minMagnitude: adjustedMagnitude,
+          limit: limit,
+          country: apiCountry,
+        );
+        earthquakes.addAll(emscEarthquakes);
+      } catch (e) {
+        // EMSC API hatası
       }
     } else if (useUsgs) {
       // Diğer ülkeler veya tüm dünya (sadece USGS seçiliyse)
@@ -107,7 +170,13 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
     // Tarihe göre sırala
     earthquakes.sort((a, b) => b.dateTime.compareTo(a.dateTime));
 
-    return earthquakes.take(limit ?? 50).toList();
+    final result = earthquakes.take(limit ?? 50).toList();
+    
+    if (kDebugMode) {
+      debugPrint('✅ [EarthquakeDataSource] Toplam ${result.length} deprem döndürülüyor');
+    }
+    
+    return result;
   }
 
   // AFAD v2 API - Canlı veri (30sn polling için)
@@ -221,6 +290,81 @@ class EarthquakeRemoteDataSourceImpl implements EarthquakeRemoteDataSource {
       return [];
     } catch (e) {
       // AFAD Fallback hatası
+      return [];
+    }
+  }
+
+  /// EMSC API - Avrupa ve çevresi için (Türkiye dahil)
+  Future<List<EarthquakeModel>> _getEmscEarthquakes({
+    double? minMagnitude,
+    int? limit,
+    String? country,
+  }) async {
+    try {
+      if (kDebugMode) {
+        debugPrint('🌍 [EMSC] API çağrılıyor: country=$country, minMag=$minMagnitude, limit=$limit');
+      }
+      
+      // Türkiye için 2 saat, Global için 12 saat - daha güncel veri
+      final hours = country == 'turkey' ? 2 : 12;
+
+      // EMSC FDSN API query parameters
+      // Note: EMSC API doesn't support 'orderby' parameter - results are sorted by time by default
+      final now = DateTime.now().toUtc();
+      final startTime = now.subtract(Duration(hours: hours));
+      
+      final queryParams = {
+        'format': 'geojson',
+        'starttime': startTime.toIso8601String(),
+        'endtime': now.toIso8601String(),
+        if (minMagnitude != null && minMagnitude >= 2.0)
+          'minmagnitude': minMagnitude.toString(),
+        'limit': (limit ?? 50).toString(),
+      };
+
+      // Ülkeye göre koordinat sınırları ekle
+      _addCountryBounds(queryParams, country);
+
+      if (kDebugMode) {
+        debugPrint('📡 [EMSC] API URL: $emscApiUrl');
+        debugPrint('📡 [EMSC] Query params: $queryParams');
+      }
+
+      final response = await dio.get(emscApiUrl, queryParameters: queryParams);
+
+      if (kDebugMode) {
+        debugPrint('📡 [EMSC] API yanıtı: status=${response.statusCode}');
+      }
+
+      if (response.statusCode == 200 && response.data != null) {
+        final features = response.data['features'] ?? [];
+        
+        if (kDebugMode) {
+          debugPrint('✅ [EMSC] ${features.length} deprem bulundu');
+        }
+        
+        final earthquakes = features
+            .map<EarthquakeModel>((json) => EarthquakeModel.fromEmscJson(json))
+            .where((eq) => eq.magnitude > 0)
+            .toList();
+            
+        if (kDebugMode) {
+          debugPrint('✅ [EMSC] ${earthquakes.length} deprem parse edildi (magnitude > 0)');
+        }
+        
+        return earthquakes;
+      }
+      
+      if (kDebugMode) {
+        debugPrint('⚠️ [EMSC] Beklenmeyen yanıt: status=${response.statusCode}');
+      }
+      
+      return [];
+    } catch (e, stackTrace) {
+      if (kDebugMode) {
+        debugPrint('❌ [EMSC] API hatası: $e');
+        debugPrint('📚 Stack trace: $stackTrace');
+      }
       return [];
     }
   }

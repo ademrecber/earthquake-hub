@@ -1,9 +1,8 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'dart:async';
+import '../services/supabase_service.dart';
 import '../../features/group_system/data/services/group_earthquake_service.dart';
 import '../../features/group_system/data/services/premium_expiry_handler.dart';
 import 'platform_billing_service.dart';
@@ -154,20 +153,43 @@ class PremiumManager {
     }
   }
 
-  /// Premium durumunu Firestore'a senkronize et
+  /// Premium durumunu Supabase'e senkronize et
+  /// DISABLED: Firestore kaldırıldı - Supabase'e geçiş yaptık
   /// Server-side validation için kritik önem taşır
   Future<void> _syncStatusToFirestore(bool isPremium) async {
     try {
-      final user = FirebaseAuth.instance.currentUser;
-      if (user == null) return;
+      // FCM token'ı direkt al (Firebase Auth'a bağımlılık yok)
+      final fcmToken = await _getFCMToken();
+      if (fcmToken == null) {
+        if (kDebugMode) {
+          print('⚠️ Premium sync: FCM token bulunamadı');
+        }
+        return;
+      }
 
-      await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
-        'isPremium': isPremium,
-        'premiumUpdatedAt': FieldValue.serverTimestamp(),
-        // Güvenlik için cihaz ID'si veya token hash'i de eklenebilir
-      }, SetOptions(merge: true));
+      // Supabase'de users tablosuna premium durumunu kaydet
+      await SupabaseService.instance.client
+          .from('users')
+          .update({
+            'is_premium': isPremium,
+            'premium_updated_at': DateTime.now().toIso8601String(),
+          })
+          .eq('fcm_token', fcmToken);
     } catch (e) {
       // Sync error - silent fail
+      if (kDebugMode) {
+        print('⚠️ Premium status sync hatası: $e');
+      }
+    }
+  }
+
+  /// FCM token'ı al (Firebase Auth'a bağımlılık yok)
+  Future<String?> _getFCMToken() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString('fcm_token');
+    } catch (e) {
+      return null;
     }
   }
 

@@ -1,7 +1,5 @@
 import 'package:geolocator/geolocator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:cloud_functions/cloud_functions.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'dart:math';
 import '../../domain/entities/sos_call_entity.dart';
@@ -50,29 +48,10 @@ class SosService {
   }
 
   /// Free kullanıcılar için anonymous user ID oluştur veya mevcut olanı getir
-  /// CRITICAL: Firebase Anonymous Authentication kullan (Firestore rules için)
+  /// DISABLED: Firebase Anonymous Auth kaldırıldı - Supabase'e geçiş yaptık
+  /// SharedPreferences kullanarak local'de saklanıyor
   Future<String> _getOrCreateAnonymousUserId() async {
     try {
-      final auth = FirebaseAuth.instance;
-      
-      // Eğer zaten anonymous kullanıcı giriş yapmışsa, onu kullan
-      if (auth.currentUser != null && auth.currentUser!.isAnonymous) {
-        return auth.currentUser!.uid;
-      }
-      
-      // Eğer premium kullanıcı giriş yapmışsa, onu kullan
-      if (auth.currentUser != null && !auth.currentUser!.isAnonymous) {
-        return auth.currentUser!.uid;
-      }
-      
-      // Anonymous kullanıcı girişi yap
-      final userCredential = await auth.signInAnonymously();
-      debugPrint('✅ [SOS] Firebase Anonymous Authentication başarılı: ${userCredential.user?.uid}');
-      
-      return userCredential.user!.uid;
-    } catch (e) {
-      // Firebase Anonymous Auth hatası - fallback olarak manuel ID oluştur
-      debugPrint('⚠️ [SOS] Firebase Anonymous Auth hatası, fallback kullanılıyor: $e');
       final prefs = await SharedPreferences.getInstance();
       String? anonymousId = prefs.getString('anonymous_user_id');
       
@@ -80,9 +59,14 @@ class SosService {
         // Yeni anonymous ID oluştur
         anonymousId = 'anonymous_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(10000)}';
         await prefs.setString('anonymous_user_id', anonymousId);
+        debugPrint('✅ [SOS] Yeni anonymous ID oluşturuldu: $anonymousId');
       }
       
       return anonymousId;
+    } catch (e) {
+      // Fallback: timestamp bazlı ID
+      debugPrint('⚠️ [SOS] Anonymous ID oluşturma hatası, fallback kullanılıyor: $e');
+      return 'anonymous_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(10000)}';
     }
   }
 
@@ -173,29 +157,12 @@ class SosService {
 
       // Firebase'e kaydet (geçmiş olarak değil, sadece aktif durum için)
       final callId = await _repository.createSosCall(sosCall);
-      debugPrint('✅ [SOS] Free kullanıcı SOS çağrısı Firebase\'e kaydedildi: $callId');
+      debugPrint('✅ [SOS] Free kullanıcı SOS çağrısı Supabase\'e kaydedildi: $callId');
 
-      // Bildirim göndermek için Cloud Function'ı çağır
-      try {
-        final functions = FirebaseFunctions.instance;
-        final callable = functions.httpsCallable('sendSosNotification');
-        debugPrint('📤 [SOS] Cloud Function çağrılıyor...');
-        final result = await callable.call({
-          'userName': userName,
-          'phone': phone,
-          'message': message,
-          'latitude': latitude,
-          'longitude': longitude,
-          'userId': userId,
-          'isPremium': false,
-        });
-        debugPrint('✅ [SOS] Cloud Function başarılı: ${result.data}');
-      } catch (e, stackTrace) {
-        // Bildirim hatası kritik değil, devam et
-        debugPrint('⚠️ [SOS] Bildirim gönderme hatası: $e');
-        debugPrint('⚠️ [SOS] Stack trace: $stackTrace');
-        // Cloud Function deploy edilmemiş olabilir, bu durumda devam et
-      }
+      // DISABLED: Firebase Cloud Functions kaldırıldı - Supabase'e geçiş yaptık
+      // Bildirimler artık Supabase Edge Function veya FCM direkt kullanılacak
+      debugPrint('📤 [SOS] Bildirim gönderme (Cloud Function devre dışı)');
+      // TODO: Supabase Edge Function veya FCM direkt kullanılacak
 
       // Free kullanıcılar için konum güncelleme timer'ı başlatma (maliyet)
       // Sadece bildirim gönderildi, aktif durum Firebase'de

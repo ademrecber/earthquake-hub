@@ -169,12 +169,22 @@ class LocationSettingsBloc extends Bloc<LocationSettingsEvent, LocationSettingsS
     GetCurrentLocation event,
     Emitter<LocationSettingsState> emit,
   ) async {
+    // BLoC kapalıysa işlemi iptal et (hot reload için)
+    if (isClosed) return;
+    
     emit(LocationSettingsLoading());
     try {
       final location = await getCurrentLocationUseCase();
-      emit(CurrentLocationLoaded(location: location));
+      
+      // BLoC hala açıksa emit et
+      if (!isClosed) {
+        emit(CurrentLocationLoaded(location: location));
+      }
     } catch (e) {
-      emit(LocationSettingsError(message: e.toString()));
+      // BLoC hala açıksa hata göster
+      if (!isClosed) {
+        emit(LocationSettingsError(message: e.toString()));
+      }
     }
   }
 

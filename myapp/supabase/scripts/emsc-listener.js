@@ -4,6 +4,7 @@
 
 const WebSocket = require('ws');
 const axios = require('axios');
+const http = require('http');
 
 const SUPABASE_URL = process.env.SUPABASE_URL || '';
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';
@@ -175,11 +176,29 @@ console.log(`[EMSC] Edge Function URL: ${EDGE_FUNCTION_URL}`);
 
 connect();
 
+// RENDER İÇİN GEREKLİ OLAN "DUMMY" (SAHTE) SUNUCU
+// Render, bir port dinlemezsek uygulamayı kapatır.
+// Bu yüzden basit bir HTTP sunucusu açıyoruz (ÜCRETSİZ Web Service için)
+const port = process.env.PORT || 3000;
+
+const server = http.createServer((req, res) => {
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'text/plain');
+  res.end('EMSC Listener Calisiyor (Deprem Bekcisi Aktif)\n');
+});
+
+server.listen(port, () => {
+  console.log(`[RENDER] Health check sunucusu ${port} portunda çalışıyor.`);
+});
+
 // Graceful shutdown
 process.on('SIGINT', () => {
   console.log('[EMSC] Shutting down...');
   if (ws) {
     ws.close();
+  }
+  if (server) {
+    server.close();
   }
   process.exit(0);
 });

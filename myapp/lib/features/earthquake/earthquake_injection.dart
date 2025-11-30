@@ -2,7 +2,8 @@ import 'package:get_it/get_it.dart';
 import 'package:dio/dio.dart';
 
 import 'data/datasources/earthquake_remote_datasource.dart';
-import 'data/datasources/earthquake_firestore_datasource.dart';
+// DISABLED: Firestore datasource - Supabase'e geçiş yaptık, maliyet azaltma
+// import 'data/datasources/earthquake_firestore_datasource.dart';
 import 'data/repositories/earthquake_repository_impl.dart';
 import 'domain/repositories/earthquake_repository.dart';
 import 'domain/usecases/get_earthquakes_usecase.dart';
@@ -23,20 +24,21 @@ Future<void> setupEarthquakeModule() async {
   if (earthquakeLocator.isRegistered<EarthquakeBloc>()) {
     earthquakeLocator.unregister<EarthquakeBloc>();
   }
-  if (earthquakeLocator.isRegistered<EarthquakeFirestoreDataSource>()) {
-    earthquakeLocator.unregister<EarthquakeFirestoreDataSource>();
-  }
+  // DISABLED: Firestore datasource - Supabase'e geçiş yaptık
+  // if (earthquakeLocator.isRegistered<EarthquakeFirestoreDataSource>()) {
+  //   earthquakeLocator.unregister<EarthquakeFirestoreDataSource>();
+  // }
   if (earthquakeLocator.isRegistered<EarthquakeRemoteDataSource>()) {
     earthquakeLocator.unregister<EarthquakeRemoteDataSource>();
   }
 
   // DataSources
-  // PRIMARY: Firestore (Firebase Functions yazıyor - tek kaynak)
-  earthquakeLocator.registerLazySingleton<EarthquakeFirestoreDataSource>(
-    () => EarthquakeFirestoreDataSource(),
-  );
+  // DISABLED: Firestore datasource - Supabase'e geçiş yaptık, maliyet azaltma
+  // earthquakeLocator.registerLazySingleton<EarthquakeFirestoreDataSource>(
+  //   () => EarthquakeFirestoreDataSource(),
+  // );
 
-  // FALLBACK: Remote API (Firestore boşsa veya diğer ülkeler için)
+  // PRIMARY: Remote API (AFAD, USGS, EMSC)
   earthquakeLocator.registerLazySingleton<EarthquakeRemoteDataSource>(
     () => EarthquakeRemoteDataSourceImpl(dio: sl<Dio>()),
   );
@@ -44,7 +46,7 @@ Future<void> setupEarthquakeModule() async {
   // Repositories
   earthquakeLocator.registerLazySingleton<EarthquakeRepository>(
     () => EarthquakeRepositoryImpl(
-      firestoreDataSource: sl<EarthquakeFirestoreDataSource>(),
+      // firestoreDataSource: sl<EarthquakeFirestoreDataSource>(), // DISABLED
       remoteDataSource: sl<EarthquakeRemoteDataSource>(),
     ),
   );

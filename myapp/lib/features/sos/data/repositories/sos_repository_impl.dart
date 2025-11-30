@@ -1,13 +1,14 @@
 import 'dart:async';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter/foundation.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../domain/entities/sos_call_entity.dart';
 import '../../domain/repositories/sos_repository.dart';
+import '../../../../core/services/supabase_service.dart';
 
 class SosRepositoryImpl implements SosRepository {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  static const String _collection = 'sos_calls';
+  final SupabaseClient _supabase = SupabaseService.instance.client;
+  static const String _table = 'sos_calls';
 
   @override
   Future<List<SosCallEntity>> getActiveSosCalls({
@@ -16,47 +17,28 @@ class SosRepositoryImpl implements SosRepository {
     required double radiusKm,
   }) async {
     try {
-      debugPrint('🔍 [SOS] Firestore\'dan aktif çağrılar getiriliyor...');
+      debugPrint('🔍 [SOS] Supabase\'den aktif çağrılar getiriliyor...');
       
-      // OPTIMIZE: Index gerektirmemek için location range query'leri kaldırıldı
-      // Sadece status filtresi kullanılıp client-side filtering yapılıyor
-      final snapshot = await _firestore
-          .collection(_collection)
-          .where('status', isEqualTo: 'active')
-          .get();
+      // PostGIS function kullanarak yakındaki aktif çağrıları bul
+      final response = await _supabase.rpc(
+        'get_nearby_active_sos_calls',
+        params: {
+          'user_latitude': latitude,
+          'user_longitude': longitude,
+          'radius_km': radiusKm,
+        },
+      );
 
-      debugPrint('📊 [SOS] Firestore\'dan ${snapshot.docs.length} adet aktif çağrı bulundu');
+      debugPrint('📊 [SOS] Supabase\'den ${response.length} adet yakındaki çağrı bulundu');
 
-      final sosCalls = <SosCallEntity>[];
-
-      for (final doc in snapshot.docs) {
+      final sosCalls = response.map((data) {
         try {
-          final data = doc.data();
-          final callLocation = SosLocation.fromJson(
-            Map<String, dynamic>.from(data['location'] as Map),
-          );
-
-          // Client-side mesafe kontrolü (index gerektirmez)
-          final distance = Geolocator.distanceBetween(
-                latitude,
-                longitude,
-                callLocation.latitude,
-                callLocation.longitude,
-              ) /
-              1000; // km
-
-          if (distance <= radiusKm) {
-            final entity = _mapToEntity(doc.id, Map<String, dynamic>.from(data));
-            sosCalls.add(entity);
-            debugPrint('✅ [SOS] Yakındaki çağrı eklendi: ${entity.userName} (${distance.toStringAsFixed(2)}km)');
-          } else {
-            debugPrint('🚫 [SOS] Çağrı çok uzak: ${distance.toStringAsFixed(2)}km > ${radiusKm}km');
-          }
+          return _mapFromSupabase(data);
         } catch (e) {
-          // Tek bir doküman hatası, devam et
-          debugPrint('⚠️ [SOS] getActiveSosCalls doküman parse hatası: $e');
+          debugPrint('⚠️ [SOS] getActiveSosCalls parse hatası: $e');
+          return null;
         }
-      }
+      }).whereType<SosCallEntity>().toList();
 
       debugPrint('✅ [SOS] Toplam ${sosCalls.length} adet yakındaki çağrı döndürülüyor');
       return sosCalls;
@@ -69,20 +51,19 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<SosCallEntity?> getUserActiveSosCall(String userId) async {
     try {
-      final snapshot = await _firestore
-          .collection(_collection)
-          .where('userId', isEqualTo: userId)
-          .where('status', isEqualTo: 'active')
+      final response = await _supabase
+          .from(_table)
+          .select()
+          .eq('user_id', userId)
+          .eq('status', 'active')
           .limit(1)
-          .get();
+          .maybeSingle();
 
-      if (snapshot.docs.isEmpty) return null;
+      if (response == null) return null;
 
-      return _mapToEntity(
-        snapshot.docs.first.id,
-        Map<String, dynamic>.from(snapshot.docs.first.data()),
-      );
+      return _mapFromSupabase(response);
     } catch (e) {
+      debugPrint('⚠️ [SOS] getUserActiveSosCall hatası: $e');
       return null;
     }
   }
@@ -90,21 +71,15 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<List<SosCallEntity>> getUserSosCalls(String userId) async {
     try {
-      // OPTIMIZE: Index gerektirmemek için orderBy kaldırıldı, client-side sorting yapılacak
-      final snapshot = await _firestore
-          .collection(_collection)
-          .where('userId', isEqualTo: userId)
-          .get();
+      final response = await _supabase
+          .from(_table)
+          .select()
+          .eq('user_id', userId)
+          .order('created_at', ascending: false);
 
-      final calls = snapshot.docs
-          .map((doc) =>
-              _mapToEntity(doc.id, Map<String, dynamic>.from(doc.data())))
+      return (response as List)
+          .map((data) => _mapFromSupabase(data))
           .toList();
-      
-      // Client-side sorting (index gerektirmez)
-      calls.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      
-      return calls;
     } catch (e) {
       debugPrint('⚠️ [SOS] getUserSosCalls hatası: $e');
       return [];
@@ -115,29 +90,20 @@ class SosRepositoryImpl implements SosRepository {
   Future<List<SosCallEntity>> getUserSosCallsByDate(
       String userId, String date) async {
     try {
-      // OPTIMIZE: Index gerektirmemek için sadece userId filtresi kullan
-      // Tarih filtresini client-side yap
       final startOfDay = '${date}T00:00:00.000Z';
       final endOfDay = '${date}T23:59:59.999Z';
 
-      final snapshot = await _firestore
-          .collection(_collection)
-          .where('userId', isEqualTo: userId)
-          .get();
+      final response = await _supabase
+          .from(_table)
+          .select()
+          .eq('user_id', userId)
+          .gte('created_at', startOfDay)
+          .lte('created_at', endOfDay)
+          .order('created_at', ascending: false);
 
-      // Client-side tarih filtresi (index gerektirmez)
-      final startDateTime = DateTime.parse(startOfDay);
-      final endDateTime = DateTime.parse(endOfDay);
-
-      return snapshot.docs
-          .map((doc) =>
-              _mapToEntity(doc.id, Map<String, dynamic>.from(doc.data())))
-          .where((call) {
-        final createdAt = call.createdAt;
-        return createdAt
-                .isAfter(startDateTime.subtract(const Duration(seconds: 1))) &&
-            createdAt.isBefore(endDateTime.add(const Duration(seconds: 1)));
-      }).toList();
+      return (response as List)
+          .map((data) => _mapFromSupabase(data))
+          .toList();
     } catch (e) {
       debugPrint('⚠️ [SOS] getUserSosCallsByDate hatası: $e');
       return [];
@@ -147,23 +113,33 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<String> createSosCall(SosCallEntity sosCall) async {
     try {
-      final docRef = await _firestore.collection(_collection).add({
-        'userId': sosCall.userId,
-        'userName': sosCall.userName,
-        'phone': sosCall.phone,
-        'message': sosCall.message,
-        'location': sosCall.location.toJson(),
-        'status': sosCall.status.name,
-        'createdAt': sosCall.createdAt.toIso8601String(),
-        'updatedAt': sosCall.updatedAt.toIso8601String(),
-        'helpAcceptedBy': sosCall.helpAcceptedBy,
-        'helpConfirmedBy': sosCall.helpConfirmedBy,
-        'isPremium': sosCall.isPremium,
-        'expiresAt': sosCall.expiresAt?.toIso8601String(),
-      });
+      // PostGIS POINT oluştur (longitude, latitude sırası)
+      final point = 'POINT(${sosCall.location.longitude} ${sosCall.location.latitude})';
 
-      return docRef.id;
+      final response = await _supabase
+          .from(_table)
+          .insert({
+            'user_id': sosCall.userId,
+            'user_name': sosCall.userName,
+            'phone': sosCall.phone,
+            'message': sosCall.message,
+            'location': point,
+            'latitude': sosCall.location.latitude,
+            'longitude': sosCall.location.longitude,
+            'status': sosCall.status.name,
+            'created_at': sosCall.createdAt.toIso8601String(),
+            'updated_at': sosCall.updatedAt.toIso8601String(),
+            'help_accepted_by': sosCall.helpAcceptedBy,
+            'help_confirmed_by': sosCall.helpConfirmedBy,
+            'is_premium': sosCall.isPremium,
+            'expires_at': sosCall.expiresAt?.toIso8601String(),
+          })
+          .select()
+          .single();
+
+      return response['id'] as String;
     } catch (e) {
+      debugPrint('❌ [SOS] createSosCall hatası: $e');
       throw Exception('Failed to create SOS call: $e');
     }
   }
@@ -171,17 +147,25 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<void> updateSosCall(SosCallEntity sosCall) async {
     try {
-      await _firestore.collection(_collection).doc(sosCall.id).update({
-        'userName': sosCall.userName,
-        'phone': sosCall.phone,
-        'message': sosCall.message,
-        'location': sosCall.location.toJson(),
-        'status': sosCall.status.name,
-        'updatedAt': sosCall.updatedAt.toIso8601String(),
-        'helpAcceptedBy': sosCall.helpAcceptedBy,
-        'helpConfirmedBy': sosCall.helpConfirmedBy,
-      });
+      final point = 'POINT(${sosCall.location.longitude} ${sosCall.location.latitude})';
+
+      await _supabase
+          .from(_table)
+          .update({
+            'user_name': sosCall.userName,
+            'phone': sosCall.phone,
+            'message': sosCall.message,
+            'location': point,
+            'latitude': sosCall.location.latitude,
+            'longitude': sosCall.location.longitude,
+            'status': sosCall.status.name,
+            'updated_at': sosCall.updatedAt.toIso8601String(),
+            'help_accepted_by': sosCall.helpAcceptedBy,
+            'help_confirmed_by': sosCall.helpConfirmedBy,
+          })
+          .eq('id', sosCall.id);
     } catch (e) {
+      debugPrint('❌ [SOS] updateSosCall hatası: $e');
       throw Exception('Failed to update SOS call: $e');
     }
   }
@@ -190,11 +174,19 @@ class SosRepositoryImpl implements SosRepository {
   Future<void> updateSosCallLocation(
       String callId, SosLocation location) async {
     try {
-      await _firestore.collection(_collection).doc(callId).update({
-        'location': location.toJson(),
-        'updatedAt': DateTime.now().toIso8601String(),
-      });
+      final point = 'POINT(${location.longitude} ${location.latitude})';
+
+      await _supabase
+          .from(_table)
+          .update({
+            'location': point,
+            'latitude': location.latitude,
+            'longitude': location.longitude,
+            'updated_at': DateTime.now().toIso8601String(),
+          })
+          .eq('id', callId);
     } catch (e) {
+      debugPrint('❌ [SOS] updateSosCallLocation hatası: $e');
       throw Exception('Failed to update SOS call location: $e');
     }
   }
@@ -202,23 +194,27 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<void> acceptHelp(String callId, String userId) async {
     try {
-      final docRef = _firestore.collection(_collection).doc(callId);
-      final doc = await docRef.get();
+      final response = await _supabase
+          .from(_table)
+          .select('help_accepted_by, status')
+          .eq('id', callId)
+          .single();
 
-      if (!doc.exists) return;
-
-      final data = doc.data()!;
-      final helpAcceptedBy = List<String>.from(data['helpAcceptedBy'] ?? []);
+      final helpAcceptedBy = List<String>.from(response['help_accepted_by'] ?? []);
 
       if (!helpAcceptedBy.contains(userId)) {
         helpAcceptedBy.add(userId);
-        await docRef.update({
-          'helpAcceptedBy': helpAcceptedBy,
-          'status': 'helpComing',
-          'updatedAt': DateTime.now().toIso8601String(),
-        });
+        await _supabase
+            .from(_table)
+            .update({
+              'help_accepted_by': helpAcceptedBy,
+              'status': 'helpComing',
+              'updated_at': DateTime.now().toIso8601String(),
+            })
+            .eq('id', callId);
       }
     } catch (e) {
+      debugPrint('❌ [SOS] acceptHelp hatası: $e');
       throw Exception('Failed to accept help: $e');
     }
   }
@@ -226,22 +222,26 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<void> confirmHelp(String callId, String userId) async {
     try {
-      final docRef = _firestore.collection(_collection).doc(callId);
-      final doc = await docRef.get();
+      final response = await _supabase
+          .from(_table)
+          .select('help_confirmed_by')
+          .eq('id', callId)
+          .single();
 
-      if (!doc.exists) return;
-
-      final data = doc.data()!;
-      final helpConfirmedBy = List<String>.from(data['helpConfirmedBy'] ?? []);
+      final helpConfirmedBy = List<String>.from(response['help_confirmed_by'] ?? []);
 
       if (!helpConfirmedBy.contains(userId)) {
         helpConfirmedBy.add(userId);
-        await docRef.update({
-          'helpConfirmedBy': helpConfirmedBy,
-          'updatedAt': DateTime.now().toIso8601String(),
-        });
+        await _supabase
+            .from(_table)
+            .update({
+              'help_confirmed_by': helpConfirmedBy,
+              'updated_at': DateTime.now().toIso8601String(),
+            })
+            .eq('id', callId);
       }
     } catch (e) {
+      debugPrint('❌ [SOS] confirmHelp hatası: $e');
       throw Exception('Failed to confirm help: $e');
     }
   }
@@ -249,11 +249,15 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<void> cancelSosCall(String callId) async {
     try {
-      await _firestore.collection(_collection).doc(callId).update({
-        'status': 'cancelled',
-        'updatedAt': DateTime.now().toIso8601String(),
-      });
+      await _supabase
+          .from(_table)
+          .update({
+            'status': 'cancelled',
+            'updated_at': DateTime.now().toIso8601String(),
+          })
+          .eq('id', callId);
     } catch (e) {
+      debugPrint('❌ [SOS] cancelSosCall hatası: $e');
       throw Exception('Failed to cancel SOS call: $e');
     }
   }
@@ -261,11 +265,15 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<void> completeSosCall(String callId) async {
     try {
-      await _firestore.collection(_collection).doc(callId).update({
-        'status': 'completed',
-        'updatedAt': DateTime.now().toIso8601String(),
-      });
+      await _supabase
+          .from(_table)
+          .update({
+            'status': 'completed',
+            'updated_at': DateTime.now().toIso8601String(),
+          })
+          .eq('id', callId);
     } catch (e) {
+      debugPrint('❌ [SOS] completeSosCall hatası: $e');
       throw Exception('Failed to complete SOS call: $e');
     }
   }
@@ -273,8 +281,12 @@ class SosRepositoryImpl implements SosRepository {
   @override
   Future<void> deleteSosCall(String callId) async {
     try {
-      await _firestore.collection(_collection).doc(callId).delete();
+      await _supabase
+          .from(_table)
+          .delete()
+          .eq('id', callId);
     } catch (e) {
+      debugPrint('❌ [SOS] deleteSosCall hatası: $e');
       throw Exception('Failed to delete SOS call: $e');
     }
   }
@@ -289,23 +301,28 @@ class SosRepositoryImpl implements SosRepository {
     final controller = StreamController<List<SosCallEntity>>();
 
     try {
-      // OPTIMIZE: Index gerektirmemek için location range query'leri kaldırıldı
-      // Sadece status filtresi kullanılıp client-side filtering yapılıyor
-      final stream = _firestore
-          .collection(_collection)
-          .where('status', isEqualTo: 'active')
-          .snapshots();
+      // Supabase Realtime subscription
+      // NOT: Supabase stream'de 'or' yok, bu yüzden status filtresini kaldırıp client-side filtreleme yapıyoruz
+      final stream = _supabase
+          .from(_table)
+          .stream(primaryKey: ['id']);
 
       stream.listen(
-        (snapshot) {
+        (data) {
           try {
             final sosCalls = <SosCallEntity>[];
 
-            for (final doc in snapshot.docs) {
+            for (final item in data) {
               try {
-                final data = doc.data();
-                final callLocation = SosLocation.fromJson(
-                  Map<String, dynamic>.from(data['location'] as Map),
+                // Client-side status filtresi (active veya helpComing)
+                final status = item['status']?.toString();
+                if (status != 'active' && status != 'helpComing') {
+                  continue;
+                }
+
+                final callLocation = SosLocation(
+                  latitude: (item['latitude'] as num?)?.toDouble() ?? 0.0,
+                  longitude: (item['longitude'] as num?)?.toDouble() ?? 0.0,
                 );
 
                 final distance = Geolocator.distanceBetween(
@@ -317,32 +334,26 @@ class SosRepositoryImpl implements SosRepository {
                     1000;
 
                 if (distance <= radiusKm) {
-                  sosCalls.add(
-                      _mapToEntity(doc.id, Map<String, dynamic>.from(data)));
+                  sosCalls.add(_mapFromSupabase(item));
                 }
               } catch (e) {
-                // Tek bir doküman hatası, devam et
-                debugPrint('⚠️ [SOS] Doküman parse hatası: $e');
+                debugPrint('⚠️ [SOS] watchActiveSosCalls parse hatası: $e');
               }
             }
 
             controller.add(sosCalls);
           } catch (e) {
-            debugPrint(
-                '⚠️ [SOS] watchActiveSosCalls snapshot işleme hatası: $e');
+            debugPrint('⚠️ [SOS] watchActiveSosCalls işleme hatası: $e');
             controller.add(<SosCallEntity>[]);
           }
         },
         onError: (error) {
-          // PERMISSION_DENIED veya diğer hatalar
           debugPrint('⚠️ [SOS] watchActiveSosCalls hatası: $error');
-          // Hata durumunda boş liste gönder, stream'i kapatma
           controller.add(<SosCallEntity>[]);
         },
-        cancelOnError: false, // Hata olsa bile stream devam etsin
+        cancelOnError: false,
       );
     } catch (e) {
-      // Stream oluşturma hatası
       debugPrint('⚠️ [SOS] watchActiveSosCalls stream oluşturma hatası: $e');
       controller.add(<SosCallEntity>[]);
       controller.close();
@@ -351,28 +362,30 @@ class SosRepositoryImpl implements SosRepository {
     return controller.stream;
   }
 
-  /// Firestore document'ını entity'ye çevir
-  SosCallEntity _mapToEntity(String id, Map<String, dynamic> data) {
+  /// Supabase'den gelen veriyi entity'ye çevir
+  SosCallEntity _mapFromSupabase(Map<String, dynamic> data) {
     return SosCallEntity(
-      id: id,
-      userId: data['userId'] ?? '',
-      userName: data['userName'] ?? '',
-      phone: data['phone'] ?? '',
-      message: data['message'],
-      location: SosLocation.fromJson(
-        Map<String, dynamic>.from(data['location'] as Map),
+      id: data['id']?.toString() ?? '',
+      userId: data['user_id']?.toString() ?? '',
+      userName: data['user_name']?.toString() ?? '',
+      phone: data['phone']?.toString() ?? '',
+      message: data['message']?.toString(),
+      location: SosLocation(
+        latitude: (data['latitude'] as num?)?.toDouble() ?? 0.0,
+        longitude: (data['longitude'] as num?)?.toDouble() ?? 0.0,
       ),
       status: SosStatus.values.firstWhere(
-        (e) => e.name == data['status'],
+        (e) => e.name == data['status']?.toString(),
         orElse: () => SosStatus.active,
       ),
-      createdAt: DateTime.parse(data['createdAt']),
-      updatedAt: DateTime.parse(data['updatedAt']),
-      helpAcceptedBy: List<String>.from(data['helpAcceptedBy'] ?? []),
-      helpConfirmedBy: List<String>.from(data['helpConfirmedBy'] ?? []),
-      isPremium: data['isPremium'] ?? false,
-      expiresAt:
-          data['expiresAt'] != null ? DateTime.parse(data['expiresAt']) : null,
+      createdAt: DateTime.parse(data['created_at'] as String),
+      updatedAt: DateTime.parse(data['updated_at'] as String),
+      helpAcceptedBy: List<String>.from(data['help_accepted_by'] ?? []),
+      helpConfirmedBy: List<String>.from(data['help_confirmed_by'] ?? []),
+      isPremium: data['is_premium'] as bool? ?? false,
+      expiresAt: data['expires_at'] != null
+          ? DateTime.parse(data['expires_at'] as String)
+          : null,
     );
   }
 }

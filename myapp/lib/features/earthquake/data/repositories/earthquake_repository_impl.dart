@@ -1,21 +1,23 @@
 import '../../domain/entities/earthquake_entity.dart';
 import '../../domain/repositories/earthquake_repository.dart';
 import '../datasources/earthquake_remote_datasource.dart';
-import '../datasources/earthquake_firestore_datasource.dart';
+// DISABLED: Firestore datasource - Supabase'e geçiş yaptık, maliyet azaltma
+// import '../datasources/earthquake_firestore_datasource.dart';
 
 /// MODÜLER DEPREM REPOSITORY
 /// 
 /// Strateji:
-/// 1. PRIMARY: Firestore'dan oku (Firebase Functions yazıyor - tek kaynak)
-/// 2. FALLBACK: API'den çek (Firestore boşsa veya hata varsa)
+/// 1. PRIMARY: API'den çek (AFAD, USGS, EMSC)
+/// 2. Supabase: Deprem verileri Supabase'de saklanıyor (bildirimler için)
 /// 
-/// Bu sayede hem liste hem bildirimler aynı kaynaktan geliyor!
+/// Firestore kaldırıldı - maliyet azaltma için Supabase kullanıyoruz!
 class EarthquakeRepositoryImpl implements EarthquakeRepository {
-  final EarthquakeFirestoreDataSource firestoreDataSource;
+  // DISABLED: Firestore datasource - Supabase'e geçiş yaptık
+  // final EarthquakeFirestoreDataSource firestoreDataSource;
   final EarthquakeRemoteDataSource remoteDataSource;
 
   EarthquakeRepositoryImpl({
-    required this.firestoreDataSource,
+    // required this.firestoreDataSource,
     required this.remoteDataSource,
   });
 
@@ -30,29 +32,10 @@ class EarthquakeRepositoryImpl implements EarthquakeRepository {
     try {
       final List<EarthquakeEntity> allEarthquakes = [];
       
-      // Network seçimlerini kontrol et
-      final useAfad = networks == null || networks.contains('AFAD');
-      final isTurkey = country == 'turkey' || country == null;
-
-      // 1. AFAD için: Firestore (PRIMARY) → API (FALLBACK)
-      if (useAfad && isTurkey) {
-        try {
-          final firestoreEarthquakes = await firestoreDataSource.getEarthquakes(
-            minMagnitude: minMagnitude,
-            limit: limit,
-            country: country,
-            networks: ['AFAD'], // Sadece AFAD için Firestore
-          );
-          
-          if (firestoreEarthquakes.isNotEmpty) {
-            allEarthquakes.addAll(firestoreEarthquakes);
-          }
-        } catch (e) {
-          // Firestore hatası - API'ye geç
-        }
-      }
-
-      // 2. Tüm API'lerden çek (USGS, AFAD API fallback, diğer ülkeler)
+      // DISABLED: Firestore kaldırıldı - Supabase'e geçiş yaptık
+      // Artık sadece API'den çekiyoruz (AFAD, USGS, EMSC)
+      
+      // Tüm API'lerden çek (USGS, AFAD API, EMSC, diğer ülkeler)
       // RemoteDataSource zaten akıllı seçim yapıyor:
       // - Türkiye + AFAD seçiliyse → AFAD API (Firestore boşsa)
       // - Türkiye + USGS seçiliyse → USGS API
@@ -66,11 +49,8 @@ class EarthquakeRepositoryImpl implements EarthquakeRepository {
           networks: networks,
         );
         
-        // Firestore'dan gelenleri API'den gelenlerle birleştir
-        // Duplicate kontrolü: aynı ID'ye sahip depremleri tekilleştir
-        final existingIds = allEarthquakes.map((e) => e.id).toSet();
-        final newFromApi = apiEarthquakes.where((e) => !existingIds.contains(e.id)).toList();
-        allEarthquakes.addAll(newFromApi);
+        // API'den gelen depremleri ekle
+        allEarthquakes.addAll(apiEarthquakes);
       } catch (e) {
         // API hatası - sadece Firestore'dan gelenlerle devam et
       }
@@ -93,7 +73,17 @@ class EarthquakeRepositoryImpl implements EarthquakeRepository {
     double? minMagnitude,
   }) async {
     try {
-      final earthquakes = await getEarthquakes(minMagnitude: minMagnitude);
+      // EMSC kullan (Türkiye için daha hızlı ve güncel)
+      // Türkiye koordinatları içinde mi kontrol et
+      final isTurkey = latitude >= 36.0 && latitude <= 42.0 && 
+                       longitude >= 26.0 && longitude <= 45.0;
+      
+      final networks = isTurkey ? ['EMSC'] : null; // Türkiye için EMSC, diğerleri için varsayılan
+      
+      final earthquakes = await getEarthquakes(
+        minMagnitude: minMagnitude,
+        networks: networks,
+      );
       
       // Mesafe hesaplama (basit)
       return earthquakes.where((earthquake) {
