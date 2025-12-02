@@ -80,6 +80,17 @@ class UpdateGroupInfo extends GroupEvent {
   List<Object?> get props => [groupId, name, description, adminId];
 }
 
+class DeleteGroup extends GroupEvent {
+  final String groupId;
+  final String adminId;
+  const DeleteGroup({
+    required this.groupId,
+    required this.adminId,
+  });
+  @override
+  List<Object?> get props => [groupId, adminId];
+}
+
 // QR Kod işlemleri
 class GenerateQRCode extends GroupEvent {
   final String groupId;
@@ -292,6 +303,7 @@ class GroupBloc extends Bloc<GroupEvent, GroupState> {
     on<LoadSafetyStatusHistory>(_onLoadSafetyStatusHistory);
     on<SetGroupLocation>(_onSetGroupLocation);
     on<LoadGroupLocation>(_onLoadGroupLocation);
+    on<DeleteGroup>(_onDeleteGroup);
   }
 
   Future<void> _onLoadUserGroups(
@@ -650,6 +662,25 @@ class GroupBloc extends Bloc<GroupEvent, GroupState> {
       add(LoadGroupDetails(event.groupId));
     } catch (e) {
       emit(GroupError('Konum yüklenemedi: $e'));
+    }
+  }
+
+  Future<void> _onDeleteGroup(
+    DeleteGroup event,
+    Emitter<GroupState> emit,
+  ) async {
+    emit(GroupLoading());
+    try {
+      final success = await _repository.deleteGroup(event.groupId, event.adminId);
+      if (success) {
+        emit(GroupSuccess('Grup silindi'));
+        // Grupları yeniden yükle
+        add(LoadUserGroups(event.adminId));
+      } else {
+        emit(GroupError('Grup silinemedi - Yetkiniz yok veya grup bulunamadı'));
+      }
+    } catch (e) {
+      emit(GroupError('Grup silinemedi: $e'));
     }
   }
 }

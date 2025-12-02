@@ -1,0 +1,22 @@
+{
+  "name": "earthquake-socket-server",
+  "version": "1.0.0",
+  "description": "AWS EC2 Socket.IO Server - Deprem Relay (0-0.5 saniye hedefi)",
+  "main": "socket-server.js",
+  "scripts": {
+    "start": "node socket-server.js",
+    "dev": "nodemon socket-server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "socket.io": "^4.7.5",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
+

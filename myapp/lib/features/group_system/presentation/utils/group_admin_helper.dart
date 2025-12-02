@@ -1,13 +1,13 @@
 import '../../domain/entities/family_group.dart';
-import '../../../auth/data/services/google_auth_service.dart';
+import '../../../auth/data/services/platform_auth_service.dart';
 
 /// Group Admin Helper - Merkezi admin kontrolü
 /// Gelecekte admin özellikleri kolayca eklenebilir
 class GroupAdminHelper {
   /// Kullanıcı grup admini mi?
   static bool isAdmin(FamilyGroup group) {
-    final currentUserId = GoogleAuthService.userId;
-    return group.adminId == currentUserId;
+    final currentUserId = PlatformAuthService.userId;
+    return currentUserId != null && group.adminId == currentUserId;
   }
 
   /// Admin özelliklerini kontrol et

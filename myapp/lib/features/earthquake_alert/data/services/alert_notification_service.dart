@@ -10,7 +10,7 @@ import 'full_screen_alert_storage.dart';
 import '../../presentation/controllers/full_screen_alert_controller.dart';
 import 'alert_sound_manager.dart';
 import 'alert_vibration_manager.dart';
-import '../../domain/enums/alert_severity.dart';
+import 'shake_intensity_calculator.dart';
 
 class AlertNotificationService {
   static final AlertNotificationService _instance =
@@ -54,10 +54,10 @@ class AlertNotificationService {
   void _onNotificationTapped(NotificationResponse response) {
     final payload = response.payload;
     if (payload == null || payload.isEmpty) return;
-    
+
     // Payload format: "earthquake_alert:${alert.id}"
     if (!payload.startsWith('earthquake_alert:')) return;
-    
+
     try {
       final alertId = payload.substring('earthquake_alert:'.length);
       unawaited(_loadAndShowAlert(alertId));
@@ -70,12 +70,12 @@ class AlertNotificationService {
   Future<void> _loadAndShowAlert(String alertId) async {
     try {
       final storedAlerts = await FullScreenAlertStorage.loadAlerts();
-      
+
       final alert = storedAlerts.firstWhere(
         (a) => a.id == alertId,
         orElse: () => throw Exception('Alert not found'),
       );
-      
+
       FullScreenAlertController.instance.showAlert(alert);
     } catch (_) {
       // Alert bulunamadı veya yüklenemedi - ignore
@@ -100,6 +100,15 @@ class AlertNotificationService {
         ?.createNotificationChannel(androidChannel);
   }
 
+  /// Bildirim göster - TÜM SENARYOLAR İÇİN ÇALIŞIR
+  /// 
+  /// GERÇEK SENARYOLAR:
+  /// 1. Foreground: FullScreenAlertController.showAlert() → Direkt tam ekran
+  /// 2. Background: fullScreenIntent: true → Android otomatik tam ekran gösterir
+  /// 3. Terminated: fullScreenIntent: true → Android uygulamayı açıp tam ekran gösterir
+  /// 4. Locked: showWhenLocked="true" → Android ekranı uyandırıp tam ekran gösterir
+  /// 
+  /// OPTIMIZE: Storage non-blocking, retry mekanizması var
   Future<void> triggerAlert(
     EarthquakeAlert alert,
     AlertCriteria criteria, {
@@ -108,53 +117,83 @@ class AlertNotificationService {
   }) async {
     await initialize();
 
+    // Storage'a kaydet (NON-BLOCKING - uygulama kapalıyken gelen bildirimler için)
+    unawaited(FullScreenAlertStorage.addAlert(alert));
+
     if (!notificationOnly) {
-      // HAYAT KURTARICI: ASLA SESSİZ MOD YOK - 24/7 MAKSIMUM UYARI!
+      // Foreground senaryosu: Tam ekran + notification + ses + titreşim
       
-      // HAYAT KURTARICI: TÜM DEPREMLER İÇİN EKRANI AÇ VE UYANDIR!
-      try {
-        await WakelockPlus.enable(); // Ekranı açık tut
-      } catch (_) {
-        // Background/isolated contexts may not allow wakelock - ignore
-      }
-      
-      // CRITICAL: Notification her zaman gösterilmeli
+      // Ekranı açık tut (NON-BLOCKING)
+      unawaited(_enableWakelock());
+
+      // Notification göster (fullScreenIntent ile - tüm senaryolarda çalışır)
       try {
         await _showNotification(alert, forceFullScreen: forceFullScreen);
       } catch (e) {
         if (kDebugMode) {
-          print('Notification gösterim hatası: $e');
+          print('⚠️ [AlertNotification] Notification hatası: $e');
+        }
+        // Retry (NON-BLOCKING)
+        _runSilently(() async {
+          await Future.delayed(const Duration(milliseconds: 500));
+          try {
+            await _showNotification(alert, forceFullScreen: forceFullScreen);
+          } catch (_) {}
+        });
+      }
+
+      // Foreground için tam ekran göster
+      try {
+        FullScreenAlertController.instance.showAlert(alert);
+      } catch (e) {
+        // Background'da gösterilemez - normal (notification yeterli)
+        if (kDebugMode) {
+          print('ℹ️ [AlertNotification] FullScreenAlertController (background normal): $e');
         }
       }
 
+      // Ses ve titreşim (NON-BLOCKING)
       if (criteria.soundEnabled) {
-        _runSilently(() => AlertSoundManager.instance.playAlertSound(alert.severity));
+        _runSilently(
+            () => AlertSoundManager.instance.playAlertSound(alert.severity));
       }
 
       if (criteria.vibrationEnabled) {
-        _runSilently(() => AlertVibrationManager.instance.triggerVibration(alert.severity));
+        _runSilently(() =>
+            AlertVibrationManager.instance.triggerVibration(alert.severity));
       }
+    } else {
+      // Background/Terminated/Locked senaryosu: Sadece notification (fullScreenIntent ile)
+      // Android otomatik olarak tam ekran gösterir (ekran kilitliyken bile)
+      try {
+        await _showNotification(alert, forceFullScreen: forceFullScreen);
+      } catch (e) {
+        if (kDebugMode) {
+          print('⚠️ [AlertNotification] Notification hatası, retry: $e');
+        }
+        // Retry (NON-BLOCKING)
+        _runSilently(() async {
+          await Future.delayed(const Duration(milliseconds: 500));
+          try {
+            await _showNotification(alert, forceFullScreen: forceFullScreen);
+          } catch (_) {}
+        });
+      }
+    }
+  }
 
-      // 60 saniye sonra wakelock'ı kapat
+  /// Wakelock'ı etkinleştir (NON-BLOCKING)
+  Future<void> _enableWakelock() async {
+    try {
+      await WakelockPlus.enable();
+      // 60 saniye sonra kapat
       Future.delayed(const Duration(seconds: 60), () async {
         try {
           await WakelockPlus.disable();
         } catch (_) {}
       });
-    } else {
-      // Background'da sadece notification göster (fullScreenIntent ile)
-      try {
-        await _showNotification(alert, forceFullScreen: forceFullScreen);
-      } catch (e) {
-        if (kDebugMode) {
-          print('Notification gösterim hatası, tekrar deneniyor: $e');
-        }
-        // Retry logic
-        _runSilently(() async {
-          await Future.delayed(const Duration(milliseconds: 500));
-          await _showNotification(alert, forceFullScreen: forceFullScreen);
-        });
-      }
+    } catch (_) {
+      // Background/isolated contexts may not allow wakelock - ignore
     }
   }
 
@@ -163,12 +202,17 @@ class AlertNotificationService {
     bool forceFullScreen = false,
   }) async {
     await _createEarthquakeAlertChannel();
-    
+
+    // AWS Socket Service'den gelen çağrılarda test kontrolü zaten yapılıyor
+    // Test butonu ile çağrıldığında isTestAlert true olacak
     final isTestAlert = alert.earthquake.source == 'TEST' ||
         alert.earthquake.id.contains('test_') ||
         alert.id.contains('test_alert_');
+
+    // KRİTİK: Test uyarısı olsa bile forceFullScreen true ise tam ekran göster
+    // Gerçek depremlerde her zaman tam ekran göster
     final shouldUseFullScreen = forceFullScreen || !isTestAlert;
-    
+
     final now = DateTime.now();
     final quakeTime = alert.earthquake.dateTime;
     final ageMinutes = now.difference(quakeTime).inMinutes;
@@ -184,6 +228,8 @@ class AlertNotificationService {
       showWhen: true,
       enableVibration: !isOldEarthquake,
       playSound: !isOldEarthquake,
+      sound: const RawResourceAndroidNotificationSound(
+          'earthquake_alert'), // ÖZEL SES
       fullScreenIntent: shouldUseFullScreen,
       category: AndroidNotificationCategory.alarm,
       visibility: NotificationVisibility.public,
@@ -195,31 +241,46 @@ class AlertNotificationService {
     );
 
     final iosDetails = DarwinNotificationDetails(
+      sound: 'earthquake_alert.aiff',
       presentAlert: true,
       presentBadge: true,
       presentSound: !isOldEarthquake,
-      interruptionLevel: isOldEarthquake 
-          ? InterruptionLevel.passive 
+      interruptionLevel: isOldEarthquake
+          ? InterruptionLevel.passive
           : InterruptionLevel.critical,
     );
 
+    // Başlık: Deprem büyüklüğü ve bölge adı
     final title = isTestAlert
-        ? '🧪 TEST - M${alert.earthquake.magnitude} Deprem Uyarısı'
-        : '🚨 GERÇEK DEPREM - M${alert.earthquake.magnitude} ${alert.earthquake.location}';
+        ? '🧪 TEST - M${alert.earthquake.magnitude.toStringAsFixed(1)} Deprem Uyarısı'
+        : '🚨 M${alert.earthquake.magnitude.toStringAsFixed(1)} - ${alert.earthquake.location}';
 
+    // Mesafe bilgisi
+    final distanceText = alert.distanceFromUserKm < 1
+        ? '${(alert.distanceFromUserKm * 1000).toInt()} metre'
+        : '${alert.distanceFromUserKm.toStringAsFixed(1)} km';
+
+    // Sarsıntı tahmini
+    final shakeIntensity = ShakeIntensityCalculator.getShakeIntensityFromAlert(alert);
+    final shakeText = ShakeIntensityCalculator.getShakeIntensityText(shakeIntensity);
+
+    // Zaman bilgisi
     final timeDiff = now.difference(quakeTime);
     String timeText;
-    if (timeDiff.inMinutes < 1) {
+    if (timeDiff.inSeconds < 30) {
       timeText = 'Az önce';
+    } else if (timeDiff.inMinutes < 1) {
+      timeText = '${timeDiff.inSeconds} saniye önce';
     } else if (timeDiff.inMinutes < 60) {
       timeText = '${timeDiff.inMinutes} dakika önce';
     } else {
       timeText = '${timeDiff.inHours} saat önce';
     }
 
+    // Bildirim mesajı: Yakınlık, bölge, sarsıntı tahmini
     final body = isTestAlert
-        ? 'Test uyarısı - ${alert.distanceFromUserKm.toStringAsFixed(1)}km uzaklık'
-        : '${alert.distanceFromUserKm.toStringAsFixed(1)}km uzaklıkta - ${_getSeverityText(alert.severity)} seviye - $timeText';
+        ? 'Test uyarısı - $distanceText uzaklık - $shakeText'
+        : '$distanceText uzaklıkta - $shakeText yaşayacaksınız - $timeText';
 
     final payload = 'earthquake_alert:${alert.id}';
 
@@ -233,19 +294,6 @@ class AlertNotificationService {
       ),
       payload: payload,
     );
-  }
-
-  String _getSeverityText(AlertSeverity severity) {
-    switch (severity) {
-      case AlertSeverity.low:
-        return 'DÜŞÜK';
-      case AlertSeverity.medium:
-        return 'ORTA';
-      case AlertSeverity.high:
-        return 'YÜKSEK';
-      case AlertSeverity.critical:
-        return 'KRİTİK';
-    }
   }
 
   Future<void> stopAllAlerts() async {

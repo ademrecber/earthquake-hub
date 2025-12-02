@@ -18,7 +18,9 @@ class NearbySosSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Başlık
-    if (state is SosNearbyCallsLoaded || state is SosActiveCallWithNearbyLoaded) {
+    if (state is SosNearbyCallsLoaded || 
+        state is SosActiveCallWithNearbyLoaded ||
+        state is SosNearbyCallsUpdated) {
       return SliverList(
         delegate: SliverChildListDelegate([
           Padding(
@@ -47,6 +49,8 @@ class NearbySosSection extends StatelessWidget {
       nearbyCalls = (state as SosNearbyCallsLoaded).sosCalls;
     } else if (state is SosActiveCallWithNearbyLoaded) {
       nearbyCalls = (state as SosActiveCallWithNearbyLoaded).nearbySosCalls;
+    } else if (state is SosNearbyCallsUpdated) {
+      nearbyCalls = (state as SosNearbyCallsUpdated).sosCalls;
     }
 
     return nearbyCalls.map((sosCall) {

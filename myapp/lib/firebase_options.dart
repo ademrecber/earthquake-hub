@@ -55,7 +55,7 @@ class DefaultFirebaseOptions {
   );
 
   static const FirebaseOptions ios = FirebaseOptions(
-    apiKey: 'AIzaSyBE9XqpxZ7CroGLfwqQ382-jm-aFVbIA84',
+    apiKey: 'AIzaSyDP5VTbb5rR-d9zkpl94-dttHCTjzt-bUk',
     appId: '1:641161329163:ios:placeholder',
     messagingSenderId: '641161329163',
     projectId: 'earthquake-hub-26cda',

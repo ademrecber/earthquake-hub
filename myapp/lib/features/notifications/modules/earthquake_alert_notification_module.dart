@@ -7,7 +7,6 @@ import '../../earthquake_alert/data/services/alert_criteria_storage.dart';
 import '../../earthquake_alert/data/services/alert_notification_service.dart';
 import '../../earthquake_alert/data/services/earthquake_history_service.dart';
 import '../../earthquake_alert/data/services/firebase_health_monitor.dart';
-import '../../earthquake_alert/data/services/full_screen_alert_storage.dart';
 import '../../earthquake_alert/domain/entities/alert_criteria.dart';
 import '../../earthquake_alert/domain/entities/earthquake_alert.dart';
 import '../../earthquake_alert/domain/enums/alert_severity.dart';
@@ -85,37 +84,35 @@ class EarthquakeAlertNotificationModule
     // Erken uyarı sistemi = deprem olduğu anda veya çok kısa süre içinde (MAX 3 dakika)
     final isLiveEarthquake = ageMinutes <= 3;
     
-    // CRITICAL: Background'da bile full-screen intent ile notification gönder
-    // Uygulama kapalıyken veya kilitli ekrandayken full-screen alert çalışmalı
-    // Canlı depremler: Notification + full-screen intent + sound + vibration
-    // Geçmiş depremler: Sadece notification (titreşim ve ses YOK)
-    await _notificationService.triggerAlert(
-      alert,
-      criteria,
-      notificationOnly: !isLiveEarthquake, // Geçmiş depremler için sadece notification (titreşim yok)
-      forceFullScreen: isLiveEarthquake, // Canlı veya yeni keşfedilmiş = full-screen intent
-    );
-
-    // Full-screen alert: Canlı depremler VEYA yeni keşfedilmiş depremler için
+    // BASİT VE GÜVENİLİR: AlertNotificationService direkt kullan
+    // Bu servis zaten tüm senaryoları handle ediyor
     if (isLiveEarthquake) {
-      if (context.isBackground) {
-        // Background'da: Storage'ye kaydet (app açıldığında göster)
-        // Ayrıca full-screen intent zaten notification ile gönderildi (kilitli ekranda çalışır)
-        try {
-          await FullScreenAlertStorage.addAlert(alert);
-        } catch (_) {}
-      } else {
-        // Foreground'da: Hemen göster
-        try {
-          FullScreenAlertController.instance.showAlert(alert);
-        } catch (e) {
-          if (kDebugMode) {
-            print('🚨 FullScreenAlertController ERROR: $e');
-          }
+      // Canlı deprem: Tam ekran bildirim (foreground, background, terminated, locked)
+      await _notificationService.triggerAlert(
+        alert,
+        criteria,
+        notificationOnly: false, // Full-screen + notification
+        forceFullScreen: true, // Kritik depremler için tam ekran
+      );
+
+      // Foreground için tam ekran göster
+      try {
+        FullScreenAlertController.instance.showAlert(alert);
+      } catch (e) {
+        // Background'da gösterilemez - notification yeterli
+        if (kDebugMode) {
+          print('⚠️ FullScreenAlertController error (normal background): $e');
         }
       }
     } else {
-      // Geçmiş deprem - sadece push notification gösterildi (full-screen intent yok)
+      // Geçmiş deprem: Sadece notification (titreşim ve ses YOK)
+      await _notificationService.triggerAlert(
+        alert,
+        criteria,
+        notificationOnly: true, // Sadece notification
+        forceFullScreen: false, // Full-screen intent YOK
+      );
+      
       if (kDebugMode) {
         print('⏰ Geçmiş deprem ($ageMinutes dakika önce) - Sadece push notification gösterildi');
       }

@@ -12,6 +12,14 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+// Google Maps API Key from local.properties (güvenli)
+def localProperties = new Properties()
+def localPropertiesFile = rootProject.file('local.properties')
+if (localPropertiesFile.exists()) {
+    localProperties.load(new FileInputStream(localPropertiesFile))
+}
+def googleMapsApiKey = localProperties.getProperty('google.maps.api.key') ?: System.getenv('GOOGLE_MAPS_API_KEY') ?: ''
+
 android {
     namespace = "com.earthquakehub.app"
     compileSdk = flutter.compileSdkVersion
@@ -45,6 +53,12 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        
+        // Google Maps API Key (güvenli - local.properties'den)
+        if (googleMapsApiKey.isEmpty()) {
+            throw new GradleException("Google Maps API Key bulunamadı! local.properties dosyasına 'google.maps.api.key=YOUR_KEY' ekleyin.")
+        }
+        manifestPlaceholders = [GOOGLE_MAPS_API_KEY: googleMapsApiKey]
     }
 
     signingConfigs {

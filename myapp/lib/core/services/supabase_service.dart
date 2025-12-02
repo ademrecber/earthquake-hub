@@ -57,7 +57,9 @@ class SupabaseService {
   }
   
   /// Kullanıcı alert subscription'ını Supabase'e kaydet
-  /// Firestore yerine Supabase kullanıyoruz
+  /// DISABLED: AWS Socket.IO kullanıyoruz - bu fonksiyon artık gereksiz
+  /// Kullanıcı kriterleri sadece local'de saklanıyor (AlertCriteriaStorage)
+  @Deprecated('AWS Socket.IO kullanılıyor - backend sync gereksiz')
   Future<void> syncAlertSubscription({
     required String fcmToken,
     required double latitude,

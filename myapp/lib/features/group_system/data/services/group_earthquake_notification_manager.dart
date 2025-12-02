@@ -5,7 +5,7 @@ import '../../domain/entities/family_group.dart';
 import '../../domain/repositories/group_repository.dart';
 import '../../../earthquake_alert/domain/entities/alert_criteria.dart';
 import '../../../earthquake_alert/data/services/alert_criteria_storage.dart';
-import '../../../auth/data/services/google_auth_service.dart';
+import '../../../auth/data/services/platform_auth_service.dart';
 import 'group_earthquake_local_storage.dart';
 import 'group_notification_service.dart';
 import 'group_safety_status_service.dart';
@@ -32,7 +32,7 @@ class GroupEarthquakeNotificationManager {
     required EarthquakeEntity earthquake,
   }) async {
     try {
-      final userId = GoogleAuthService.userId;
+      final userId = PlatformAuthService.userId;
       if (userId == null || userId.isEmpty) return;
 
       // Kullanıcının kriterlerini al
@@ -325,24 +325,39 @@ class GroupEarthquakeNotificationManager {
       );
 
       // Grup üyelerine bildirim gönder
-      final group = await _repository.getGroupById(groupId);
-      if (group != null) {
-        final member = group.members.firstWhere(
-          (m) => m.id == memberId,
-          orElse: () => throw Exception('Member not found'),
-        );
+      try {
+        final group = await _repository.getGroupById(groupId);
+        if (group != null) {
+          // Üye grupta var mı kontrol et
+          final memberExists = group.members.any((m) => m.id == memberId);
+          if (!memberExists) {
+            if (kDebugMode) {
+              print('⚠️ Üye grupta bulunamadı, durum güncellemesi atlanıyor: $groupId');
+            }
+            return;
+          }
 
-        await _safetyStatusService.reportSafetyStatus(
-          groupId: groupId,
-          memberId: memberId,
-          memberName: member.name,
-          status: status,
-          notifyGroup: true,
-        );
+          final member = group.members.firstWhere(
+            (m) => m.id == memberId,
+          );
+
+          await _safetyStatusService.reportSafetyStatus(
+            groupId: groupId,
+            memberId: memberId,
+            memberName: member.name,
+            status: status,
+            notifyGroup: true,
+          );
+        }
+      } catch (e) {
+        // Grup bulunamadı veya yetki hatası - normal, silinmiş olabilir
+        if (kDebugMode) {
+          print('⚠️ Grup durumu güncellenemedi (grup silinmiş olabilir): $e');
+        }
       }
     } catch (e) {
       if (kDebugMode) {
-        print('❌ updateMemberStatus hatası: $e');
+        print('❌ updateMemberStatus genel hatası: $e');
       }
     }
   }
@@ -364,7 +379,7 @@ class GroupEarthquakeNotificationManager {
   /// Durumu bilinmeyen üyelere hatırlatma gönder
   Future<void> _checkAndSendReminders() async {
     try {
-      final userId = GoogleAuthService.userId;
+      final userId = PlatformAuthService.userId;
       if (userId == null || userId.isEmpty) return;
 
       final groups = await _repository.getUserGroups(userId);

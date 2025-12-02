@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../bloc/sos_bloc.dart';
 import '../bloc/sos_event.dart';
 import '../bloc/sos_state.dart';
@@ -7,11 +8,17 @@ import '../../../../core/premium/premium_manager.dart';
 import '../../../auth/data/services/platform_auth_service.dart';
 import '../../../auth/presentation/pages/login_page.dart';
 import '../services/sos_location_service.dart';
+import '../pages/sos_configuration_page.dart'; // Import eklendi
 
 /// SOS çağrısı form widget'ı
 /// CRITICAL: Konum parametreleri kaldırıldı - konum sadece izin verildiğinde alınacak
 class SosCallFormWidget extends StatefulWidget {
-  const SosCallFormWidget({super.key});
+  final String? defaultMessage;
+
+  const SosCallFormWidget({
+    super.key,
+    this.defaultMessage,
+  });
 
   @override
   State<SosCallFormWidget> createState() => _SosCallFormWidgetState();
@@ -29,6 +36,108 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
   void initState() {
     super.initState();
     _checkCanSendSos();
+    // Kayıtlı bilgileri yükle (öncelik defaultMessage'da yoksa kayıtlı bilgiyi kullan)
+    _loadSavedInfo();
+
+    // Otomatik SOS gönderme (eğer defaultMessage varsa ve bilgiler doluysa)
+    if (widget.defaultMessage != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        // Bilgilerin yüklenmesini bekle
+        await _loadSavedInfo();
+
+        // Eğer bilgiler doluysa otomatik gönder
+        if (_nameController.text.isNotEmpty &&
+            _phoneController.text.isNotEmpty) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Otomatik SOS gönderiliyor...'),
+                backgroundColor: Colors.red,
+                duration: Duration(seconds: 2),
+              ),
+            );
+            _sendSosCall();
+          }
+        }
+      });
+    }
+  }
+
+  Future<void> _loadSavedInfo() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (mounted) {
+      // Bilgiler eksikse kullanıcıyı yönlendir
+      final savedName = prefs.getString('sos_user_name');
+      final savedPhone = prefs.getString('sos_user_phone');
+
+      if ((savedName == null ||
+              savedName.isEmpty ||
+              savedPhone == null ||
+              savedPhone.isEmpty) &&
+          widget.defaultMessage == null) {
+        // Eğer otomatik deprem mesajı DEĞİLSE (manuel açılışsa) ve bilgi yoksa yönlendir
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          final shouldConfig = await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            builder: (context) => AlertDialog(
+              title: const Text('Bilgiler Eksik'),
+              content: const Text(
+                  'SOS gönderebilmek için önce adınızı ve telefon numaranızı kaydetmeniz gerekmektedir.'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('İptal'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Bilgileri Gir'),
+                ),
+              ],
+            ),
+          );
+
+          if (shouldConfig == true && mounted) {
+            final result = await Navigator.push(
+              context,
+              MaterialPageRoute(
+                  builder: (context) => const SosConfigurationPage()),
+            );
+            // Geri dönüldüğünde tekrar yükle
+            if (result == true) {
+              _loadSavedInfo();
+            }
+          }
+        });
+        return;
+      }
+
+      setState(() {
+        // İsim ve telefon kayıtlıysa doldur
+        if (_nameController.text.isEmpty) {
+          _nameController.text = savedName ?? '';
+        }
+        if (_phoneController.text.isEmpty) {
+          _phoneController.text = savedPhone ?? '';
+        }
+
+        // Mesaj: defaultMessage varsa onu kullan (deprem detayı), yoksa kayıtlı notu ekle
+        if (widget.defaultMessage != null) {
+          _messageController.text = widget.defaultMessage!;
+          // Kayıtlı sağlık notlarını da ekle (yeni satırda)
+          final savedNotes = prefs.getString('sos_user_notes');
+          if (savedNotes != null && savedNotes.isNotEmpty) {
+            _messageController.text += '\n\nNOTLAR: $savedNotes';
+          }
+        } else {
+          // Deprem yoksa sadece kayıtlı notları getir (opsiyonel)
+          final savedNotes = prefs.getString('sos_user_notes');
+          if (savedNotes != null && savedNotes.isNotEmpty) {
+            _messageController.text = 'NOTLAR: $savedNotes';
+          }
+        }
+      });
+    }
   }
 
   Future<void> _checkCanSendSos() async {
@@ -61,13 +170,16 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
     // CRITICAL: Premium kullanıcılar için giriş kontrolü
     // Free kullanıcılar için giriş zorunlu değil (anonymous ID kullanılacak)
     final isPremium = PremiumManager.instance.isPremium;
-    if (isPremium && (!PlatformAuthService.isSignedIn || PlatformAuthService.userId == null)) {
+    if (isPremium &&
+        (!PlatformAuthService.isSignedIn ||
+            PlatformAuthService.userId == null)) {
       if (!mounted) return;
       final shouldLogin = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Giriş Gerekli'),
-          content: const Text('Premium kullanıcılar için giriş yapmanız gerekiyor (geçmiş kaydediliyor).'),
+          content: const Text(
+              'Premium kullanıcılar için giriş yapmanız gerekiyor (geçmiş kaydediliyor).'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -91,7 +203,7 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
           context,
           MaterialPageRoute(builder: (context) => const LoginPage()),
         );
-        
+
         // Giriş başarılıysa tekrar dene
         if (result == true && mounted && PlatformAuthService.isSignedIn) {
           _sendSosCall(); // Recursive call - giriş yapıldı, tekrar dene
@@ -103,10 +215,11 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
     // MERKEZI SERVIS: SosLocationService kullan
     try {
       final locationService = SosLocationService();
-      
+
       // Merkezi servisten konum al
-      final position = await locationService.getCurrentLocation(forceRefresh: false);
-      
+      final position =
+          await locationService.getCurrentLocation(forceRefresh: false);
+
       if (position == null) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
@@ -161,7 +274,7 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    
+
     return BlocListener<SosBloc, SosState>(
       listener: (context, state) {
         if (state is SosActiveCallLoaded) {
@@ -254,7 +367,7 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 8),
-              
+
               // Alt başlık
               Text(
                 'Acil durum yardım sistemi',
@@ -338,7 +451,7 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
                 ),
               ),
 
-                const SizedBox(height: 24),
+              const SizedBox(height: 24),
 
               // Limit uyarısı
               if (_canSendSos == false)
@@ -369,7 +482,41 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
 
               if (_canSendSos == false) const SizedBox(height: 24),
 
-              // İsim - Minimalist
+              // Acil Durum Bilgileri Alanı (Yeni)
+              Card(
+                color: Colors.red.shade50,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Otomatik Acil Durum Bilgisi',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: Colors.red.shade900,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'SOS gönderildiğinde aşağıdaki bilgiler otomatik paylaşılacaktır:',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 8),
+                      _buildAutoInfoRow(Icons.my_location, 'Canlı Konum'),
+                      _buildAutoInfoRow(Icons.person, 'Profil Adı/Soyadı'),
+                      _buildAutoInfoRow(
+                          Icons.phone, 'Kayıtlı Telefon Numarası'),
+                      if (widget.defaultMessage != null)
+                        _buildAutoInfoRow(
+                            Icons.warning, 'Deprem Bilgisi (Otomatik)'),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // İsim - Minimalist (Otomatik dolu gelebilir)
               TextFormField(
                 controller: _nameController,
                 decoration: InputDecoration(
@@ -425,16 +572,16 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
 
               // Gönder Butonu - Minimalist
               ElevatedButton.icon(
-                onPressed: (_canSendSos == false || _isLoading)
-                    ? null
-                    : _sendSosCall,
+                onPressed:
+                    (_canSendSos == false || _isLoading) ? null : _sendSosCall,
                 icon: _isLoading
                     ? const SizedBox(
                         height: 20,
                         width: 20,
                         child: CircularProgressIndicator(
                           strokeWidth: 2,
-                          valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                          valueColor:
+                              AlwaysStoppedAnimation<Color>(Colors.white),
                         ),
                       )
                     : const Icon(Icons.send_rounded),
@@ -457,6 +604,20 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildAutoInfoRow(IconData icon, String text) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Icon(icon, size: 16, color: Colors.red.shade700),
+          const SizedBox(width: 8),
+          Text(text,
+              style: TextStyle(color: Colors.red.shade900, fontSize: 12)),
+        ],
       ),
     );
   }
@@ -486,4 +647,3 @@ class _SosCallFormWidgetState extends State<SosCallFormWidget> {
     );
   }
 }
-

@@ -150,5 +150,58 @@ class GroupLocationService {
       return [];
     }
   }
+
+  /// Konum silindiğinde grup üyelerinden geçersiz konum ID'lerini temizle
+  /// Multi-location'dan konum silindiğinde çağrılmalı
+  Future<void> cleanupInvalidLocationReferences(String deletedLocationId) async {
+    try {
+      // Tüm grupları al
+      final allGroups = await _repository.getAllGroups();
+      
+      // Her grup için kontrol et
+      for (final group in allGroups) {
+        bool needsUpdate = false;
+        final updatedMembers = group.members.map((member) {
+          // Eğer üyenin groupLocationId'si silinen konum ID'sine eşitse, temizle
+          if (member.groupLocationId == deletedLocationId) {
+            needsUpdate = true;
+            return GroupMember(
+              id: member.id,
+              name: member.name,
+              email: member.email,
+              latitude: member.latitude,
+              longitude: member.longitude,
+              address: member.address,
+              lastSeen: member.lastSeen,
+              isActive: member.isActive,
+              role: member.role,
+              safetyStatus: member.safetyStatus,
+              groupLocationId: null, // Geçersiz konum ID'sini temizle
+            );
+          }
+          return member;
+        }).toList();
+
+        // Eğer güncelleme gerekiyorsa, grubu güncelle
+        if (needsUpdate) {
+          final updatedGroup = FamilyGroup(
+            id: group.id,
+            name: group.name,
+            description: group.description,
+            adminId: group.adminId,
+            members: updatedMembers,
+            createdAt: group.createdAt,
+            isActive: group.isActive,
+            settings: group.settings,
+          );
+          await _repository.updateGroup(updatedGroup);
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        print('⚠️ Konum referans temizleme hatası: $e');
+      }
+    }
+  }
 }
 

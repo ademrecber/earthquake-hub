@@ -57,16 +57,23 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun applyAlertWindowFlags() {
-        // Kilit ekranında ekranı uyandır ve göster
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-        )
-
+        // Ekranı uyandır ve kilit ekranında göster
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
+            
+            // Keyguard'ı (kilit ekranını) açmaya çalış
+            val keyguardManager = getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                keyguardManager.requestDismissKeyguard(this, null)
+            }
+        } else {
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
         }
     }
 }

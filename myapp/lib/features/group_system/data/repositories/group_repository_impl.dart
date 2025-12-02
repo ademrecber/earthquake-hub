@@ -13,6 +13,7 @@ import '../../domain/entities/group_qr_code.dart';
 import '../../domain/entities/group_join_permissions.dart';
 import '../../domain/repositories/group_repository.dart';
 import '../../../../core/services/supabase_service.dart';
+import '../../../../core/premium/premium_manager.dart';
 
 /// Group Repository Implementation - Supabase + Local Cache
 /// PRIMARY: Supabase (PostgreSQL + PostGIS)
@@ -42,6 +43,11 @@ class GroupRepositoryImpl implements GroupRepository {
     required GroupSettings settings,
   }) async {
     try {
+      // CRITICAL: Premium kontrolü - Sadece premium kullanıcılar grup oluşturabilir
+      if (!PremiumManager.instance.isPremium) {
+        throw Exception('Sadece premium kullanıcılar grup oluşturabilir');
+      }
+
       final groupId = 'group_${DateTime.now().millisecondsSinceEpoch}_${_generateRandomId()}';
       final now = DateTime.now();
 
@@ -233,13 +239,31 @@ class GroupRepositoryImpl implements GroupRepository {
   @override
   Future<bool> updateGroup(FamilyGroup group) async {
     try {
-      // Supabase'de grup bilgilerini güncelle
+      // Önce grubun varlığını kontrol et ve mevcut admin ID'yi al
+      final existingGroup = await getGroupById(group.id);
+      if (existingGroup == null) {
+        if (kDebugMode) {
+          print('⚠️ updateGroup: Grup bulunamadı (silinmiş olabilir): ${group.id}');
+        }
+        await _removeGroupFromLocalCache(group.id);
+        return false;
+      }
+
+      // CRITICAL: Admin ID değiştirilemez kontrolü
+      if (existingGroup.adminId != group.adminId) {
+        if (kDebugMode) {
+          print('❌ updateGroup: Admin ID değiştirilemez. Mevcut: ${existingGroup.adminId}, Yeni: ${group.adminId}');
+        }
+        throw Exception('Admin ID değiştirilemez');
+      }
+
+      // Supabase'de grup bilgilerini güncelle (admin_id hariç - değiştirilemez)
       await _supabase
           .from('family_groups')
           .update({
             'name': group.name,
             'description': group.description,
-            'admin_id': group.adminId,
+            // admin_id: group.adminId, // ❌ KALDIRILDI: Admin ID değiştirilemez
             'is_active': group.isActive,
             'settings': group.settings.toJson(),
             'updated_at': DateTime.now().toIso8601String(),
@@ -411,6 +435,19 @@ class GroupRepositoryImpl implements GroupRepository {
     required String? locationId,
   }) async {
     try {
+      // Önce grubun var olup olmadığını kontrol et (Cache değil, sunucu)
+      final groupCheck = await _supabase
+          .from('family_groups')
+          .select('id')
+          .eq('id', groupId)
+          .maybeSingle();
+
+      if (groupCheck == null) {
+        // Grup sunucuda yok (silinmiş), localden de temizle
+        await _removeGroupFromLocalCache(groupId);
+        return false;
+      }
+
       final group = await getGroupById(groupId);
       if (group == null) return false;
 
@@ -785,6 +822,19 @@ class GroupRepositoryImpl implements GroupRepository {
     String? address,
   }) async {
     try {
+      // Grup var mı kontrol et
+      final groupCheck = await _supabase
+          .from('family_groups')
+          .select('id')
+          .eq('id', groupId)
+          .maybeSingle();
+
+      if (groupCheck == null) {
+        // Grup yoksa, yerel cache'i temizle ve hata fırlatma (işlem başarısız ama crash yok)
+        await _removeGroupFromLocalCache(groupId);
+        throw Exception('Grup bulunamadı: $groupId');
+      }
+
       final recordId = 'safety_${DateTime.now().millisecondsSinceEpoch}_${_generateRandomId()}';
       final now = DateTime.now();
 
@@ -1029,9 +1079,6 @@ class GroupRepositoryImpl implements GroupRepository {
     }
   }
 
-  // DISABLED: _mapFirestoreToGroup - Artık kullanılmıyor (Supabase'e geçiş yaptık)
-  // Local cache'den gelen veriler zaten FamilyGroup.fromJson() ile parse ediliyor
-
   String _generateRandomId() {
     return DateTime.now().millisecondsSinceEpoch.toString().substring(7);
   }
@@ -1109,4 +1156,3 @@ class GroupRepositoryImpl implements GroupRepository {
     }
   }
 }
-

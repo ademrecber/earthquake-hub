@@ -70,7 +70,7 @@ class _SosHistoryTabState extends State<SosHistoryTab> {
     if (!mounted || widget.tabController?.index != 1) return;
 
     _hasLoadedInitial = true;
-    
+
     // Context'i Future.microtask içinde kullan
     Future.microtask(() {
       if (!mounted) return;
@@ -88,21 +88,22 @@ class _SosHistoryTabState extends State<SosHistoryTab> {
       child: BlocListener<SosBloc, SosState>(
         listener: (context, state) {
           // SOS iptal/tamamlandıktan sonra geçmiş SOS'ları yeniden yükle
-          if ((state is SosNoActiveCall ||
-                  state is SosCallCancelled ||
-                  state is SosCallCompleted) &&
-              widget.tabController != null &&
-              widget.tabController!.index == 1) {
-            // Sadece bir kez yükle
-            if (mounted &&
-                widget.tabController != null &&
-                widget.tabController!.index == 1) {
+          // CRITICAL: Premium kullanıcılar için iptal edilen çağrılar geçmişe kaydedilir
+          if (state is SosNoActiveCall ||
+              state is SosCallCancelled ||
+              state is SosCallCompleted) {
+            // Veri bayatladı, bir sonraki girişte yeniden yükle
+            _hasLoadedInitial = false;
+
+            // Eğer şu an zaten geçmiş tabındaysak, hemen yükle
+            if (widget.tabController?.index == 1 && mounted) {
               final bloc = context.read<SosBloc>();
-              Future.microtask(() {
-                if (mounted &&
-                    widget.tabController != null &&
-                    widget.tabController!.index == 1) {
+              // Supabase güncellemesi için daha uzun gecikme (RLS ve transaction için)
+              Future.delayed(const Duration(milliseconds: 1500), () {
+                if (mounted && widget.tabController?.index == 1) {
+                  debugPrint('🔄 [SOS History] İptal/tamamlama sonrası geçmiş yenileniyor...');
                   bloc.add(LoadSosHistory());
+                  _hasLoadedInitial = true; // Yüklendi işaretle
                 }
               });
             }

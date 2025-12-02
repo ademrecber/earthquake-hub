@@ -15,9 +15,11 @@ import 'features/settings/settings_injection.dart';
 import 'features/settings/presentation/bloc/settings_bloc.dart';
 import 'features/earthquake_alert/data/services/app_lifecycle_monitor.dart';
 import 'features/earthquake_alert/data/services/background_alert_service.dart';
+import 'features/earthquake_alert/data/services/aws_socket_service.dart';
 // DISABLED: FirestoreHistorySyncService - Supabase'e geçiş yaptık
 // import 'features/earthquake_alert/data/services/firestore_history_sync_service.dart';
 import 'features/firebase_realtime/data/services/firebase_fcm_service.dart';
+import 'features/firebase_realtime/data/services/enhanced_background_service.dart';
 import 'features/earthquake_alert/presentation/controllers/full_screen_alert_controller.dart';
 import 'features/notifications/core/notification_engine.dart';
 import 'core/premium/premium_manager.dart';
@@ -105,6 +107,25 @@ void main() async {
     rethrow;
   }
 
+  // TURBO MODE: AWS Socket.IO bağlantısını başlat (UI'dan önce!)
+  // 0-0.5 saniye hedefi: Direkt AWS sunucuya bağlan (18.192.122.3)
+  // NOT: UI'ın açılmasını beklememek için async başlatıyoruz (await kaldırdık)
+  try {
+    if (kDebugMode) {
+      print('🚀 [Main] AWS Socket.IO bağlantısı başlatılıyor...');
+      print('🌐 [Main] Sunucu: http://18.192.122.3:3000');
+    }
+    AwsSocketService().start(); // Await KALDIRILDI - Paralel başlat
+    if (kDebugMode) {
+      print('✅ [Main] AWS Socket.IO bağlantısı tetiklendi!');
+    }
+  } catch (e) {
+    if (kDebugMode) {
+      print('⚠️ [Main] AWS Socket.IO bağlantı hatası: $e');
+    }
+    // Hata durumunda devam et (fallback mekanizmaları var)
+  }
+
   // CRITICAL: UI'ı göster
   runApp(const EarthquakeHubApp());
 
@@ -158,6 +179,7 @@ Future<void> _initializeBackgroundServices() async {
     // DEPREM UYARI SİSTEMİ - ERKEN UYARI SİSTEMİ:
     // 1. BİRİNCİL: Firebase FCM (10-15 saniye) - Sunucu tarafı push notification
     // 2. FALLBACK: BackgroundAlertService (30-60 saniye) - Firebase çalışmazsa devreye girer
+    // 3. BACKGROUND: EnhancedBackgroundService - AWS Socket.IO background/terminated için
     // NOT: FirestoreRealtimeListener kaldırıldı - Firestore'a yazmıyoruz, direkt FCM gönderiyoruz
 
     try {
@@ -167,6 +189,21 @@ Future<void> _initializeBackgroundServices() async {
       await BackgroundAlertService.instance.startMonitoring();
     } catch (e) {
       // Background alert service initialization failed - continue anyway
+    }
+
+    // CRITICAL FIX: EnhancedBackgroundService'i başlat - AWS Socket.IO background/terminated için
+    try {
+      final enhancedService = EnhancedBackgroundService();
+      await enhancedService.initialize();
+      await enhancedService.startService(); // Background service'i başlat
+      if (kDebugMode) {
+        print('✅ EnhancedBackgroundService started - AWS Socket.IO background support enabled');
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        print('⚠️ EnhancedBackgroundService initialization failed: $e');
+      }
+      // EnhancedBackgroundService initialization failed - continue anyway
     }
 
     // NOT: AlertSubscriptionSyncService sync FirebaseFCMService._sendTokenToServer() içinde

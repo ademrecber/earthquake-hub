@@ -146,7 +146,14 @@ class _GroupSettingsWidgetState extends State<GroupSettingsWidget> {
             ),
           );
           // Başarılı kayıt sonrası modal'ı kapat
-          Navigator.pop(context);
+          // Grup silme durumunda grup listesine geri dön
+          if (mounted) {
+            Navigator.pop(context);
+            // Eğer grup silindi ise, bir önceki sayfaya da geri dön (grup detay sayfasından)
+            if (state.message.contains('silindi')) {
+              Navigator.pop(context);
+            }
+          }
         } else if (state is GroupError) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -198,6 +205,12 @@ class _GroupSettingsWidgetState extends State<GroupSettingsWidget> {
               ),
             ),
           ),
+          const SizedBox(height: 24),
+
+          // Grup Silme Bölümü
+          _buildSectionTitle('Tehlikeli İşlemler', Icons.warning, colorScheme),
+          const SizedBox(height: 12),
+          _buildDeleteGroupButton(theme, colorScheme),
         ],
       ),
       ),
@@ -343,6 +356,157 @@ class _GroupSettingsWidgetState extends State<GroupSettingsWidget> {
         ),
       ),
     );
+  }
+
+  Widget _buildDeleteGroupButton(ThemeData theme, ColorScheme colorScheme) {
+    return Card(
+      color: Colors.red.shade50,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.delete_outline, color: Colors.red, size: 24),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Grubu Sil',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          color: Colors.red,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Bu işlem geri alınamaz. Grup ve tüm verileri kalıcı olarak silinir.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: Colors.red.shade700,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () => _showDeleteGroupDialog(context),
+                icon: const Icon(Icons.delete),
+                label: const Text('Grubu Sil'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.red,
+                  side: const BorderSide(color: Colors.red),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showDeleteGroupDialog(BuildContext context) async {
+    // BuildContext'i async gap öncesi kaydet
+    if (!mounted) return;
+    final bloc = context.read<GroupBloc>();
+    final groupId = widget.group.id;
+    final adminId = widget.group.adminId;
+    
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.warning, color: Colors.red),
+            const SizedBox(width: 8),
+            const Text('Grubu Sil'),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Bu grubu silmek istediğinize emin misiniz?',
+              style: Theme.of(context).textTheme.bodyLarge,
+            ),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.red.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.red.shade200),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '⚠️ Bu işlem geri alınamaz!',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: Colors.red.shade900,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '• Grup kalıcı olarak silinecek\n'
+                    '• Tüm üyeler gruptan çıkarılacak\n'
+                    '• Grup verileri kaybolacak\n'
+                    '• Güvenlik durumu geçmişi silinecek',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.red.shade800,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'Grup adı: ${widget.group.name}',
+              style: TextStyle(
+                fontWeight: FontWeight.w600,
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('İptal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Sil'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true && mounted) {
+      // BlocListener'da başarı/hata durumları dinleniyor
+      // BuildContext async gap'ten önce kaydedildiği için güvenli
+      bloc.add(
+        DeleteGroup(
+          groupId: groupId,
+          adminId: adminId,
+        ),
+      );
+    }
   }
 }
 

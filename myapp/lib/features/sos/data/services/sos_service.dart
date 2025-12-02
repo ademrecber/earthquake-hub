@@ -7,6 +7,10 @@ import '../../domain/repositories/sos_repository.dart';
 import '../../../../core/premium/premium_manager.dart';
 import '../../../auth/data/services/platform_auth_service.dart';
 import '../../presentation/services/sos_location_service.dart';
+import '../../../../core/services/service_locator.dart';
+import '../../../group_system/domain/repositories/group_repository.dart';
+import '../../../group_system/data/services/group_safety_status_service.dart';
+import '../../../group_system/domain/entities/family_group.dart';
 import 'dart:async';
 
 /// SOS servisi - iş mantığı
@@ -71,20 +75,24 @@ class SosService {
   }
 
   /// SOS çağrısı gönder
+  /// MERKEZI SERVİS: Tüm senaryoları handle eder
+  /// - Aktif SOS varsa otomatik iptal edilir (Premium: geçmişe kaydedilir, Free: silinir)
+  /// - Free kullanıcı günlük limit kontrolü yapılır
+  /// - Premium kullanıcı sınırsız
   Future<String> sendSosCall({
     required String userName,
     required String phone,
     String? message,
     required double latitude,
     required double longitude,
+    bool fromEarthquakeAlert = false, // Deprem alert'ten mi geldi?
   }) async {
-    // Limit kontrolü
+    // 1. Limit kontrolü (Free kullanıcılar için)
     if (!await canSendSos()) {
       throw Exception('Günlük SOS hakkınızı kullandınız. Premium\'a yükseltin.');
     }
 
-    // CRITICAL: Free kullanıcılar için giriş zorunlu değil
-    // Premium kullanıcılar için giriş zorunlu (geçmiş kaydediliyor)
+    // 2. Kullanıcı ID'sini al
     String userId;
     final isPremium = PremiumManager.instance.isPremium;
     
@@ -100,75 +108,76 @@ class SosService {
       userId = await _getOrCreateAnonymousUserId();
     }
 
-    final now = DateTime.now();
-
-    if (isPremium) {
-      // Premium: Veritabanına kaydet (geçmiş için)
-      final expiresAt = now.add(const Duration(hours: 2)); // 2 saat sonra otomatik sonlandırma
-
-      final sosCall = SosCallEntity(
-        id: '', // Firestore otomatik oluşturacak
-        userId: userId,
-        userName: userName,
-        phone: phone,
-        message: message,
-        location: SosLocation(
-          latitude: latitude,
-          longitude: longitude,
-        ),
-        status: SosStatus.active,
-        createdAt: now,
-        updatedAt: now,
-        helpAcceptedBy: [],
-        helpConfirmedBy: [],
-        isPremium: isPremium,
-        expiresAt: expiresAt,
-      );
-
-      final callId = await _repository.createSosCall(sosCall);
-
-      // Konum güncelleme timer'ını başlat (3 dakikada bir)
-      _startLocationUpdateTimer(callId);
-
-      return callId;
-    } else {
-      // Free: Firebase'e kaydet (geçmiş olarak değil, sadece aktif durum için)
-      // CRITICAL: Uygulama sıfırlanınca da limit kontrolü çalışsın
-      final expiresAt = now.add(const Duration(hours: 2)); // 2 saat sonra otomatik sonlandırma
-
-      final sosCall = SosCallEntity(
-        id: '', // Firestore otomatik oluşturacak
-        userId: userId,
-        userName: userName,
-        phone: phone,
-        message: message,
-        location: SosLocation(
-          latitude: latitude,
-          longitude: longitude,
-        ),
-        status: SosStatus.active,
-        createdAt: now,
-        updatedAt: now,
-        helpAcceptedBy: [],
-        helpConfirmedBy: [],
-        isPremium: false,
-        expiresAt: expiresAt,
-      );
-
-      // Firebase'e kaydet (geçmiş olarak değil, sadece aktif durum için)
-      final callId = await _repository.createSosCall(sosCall);
-      debugPrint('✅ [SOS] Free kullanıcı SOS çağrısı Supabase\'e kaydedildi: $callId');
-
-      // DISABLED: Firebase Cloud Functions kaldırıldı - Supabase'e geçiş yaptık
-      // Bildirimler artık Supabase Edge Function veya FCM direkt kullanılacak
-      debugPrint('📤 [SOS] Bildirim gönderme (Cloud Function devre dışı)');
-      // TODO: Supabase Edge Function veya FCM direkt kullanılacak
-
-      // Free kullanıcılar için konum güncelleme timer'ı başlatma (maliyet)
-      // Sadece bildirim gönderildi, aktif durum Firebase'de
-
-      return callId;
+    // 3. Aktif SOS kontrolü - Varsa iptal et
+    SosCallEntity? activeCall;
+    try {
+      activeCall = await getActiveSosCall();
+      if (activeCall != null) {
+        debugPrint('🔄 [SOS] Aktif SOS bulundu, iptal ediliyor: ${activeCall.id}');
+        
+        if (isPremium) {
+          // Premium: İptal et (geçmişe kaydedilir)
+          await _repository.cancelSosCall(activeCall.id);
+          debugPrint('✅ [SOS] Premium kullanıcı - Eski SOS iptal edildi (geçmişe kaydedildi)');
+        } else {
+          // Free: Sil (geçmişe kaydedilmez)
+          await _repository.deleteSosCall(activeCall.id);
+          debugPrint('✅ [SOS] Free kullanıcı - Eski SOS silindi');
+        }
+        
+        _stopLocationUpdateTimer(); // Eski timer'ı durdur
+      }
+    } catch (e) {
+      debugPrint('⚠️ [SOS] Aktif SOS kontrolü hatası (devam ediliyor): $e');
     }
+
+    // 4. Yeni SOS oluştur
+    final now = DateTime.now();
+    // Tüm kullanıcılar için 1 saat timeout (kullanıcı iptal etmedikçe)
+    final expiresAt = now.add(const Duration(hours: 1));
+
+    final sosCall = SosCallEntity(
+      id: '',
+      userId: userId,
+      userName: userName,
+      phone: phone,
+      message: message,
+      location: SosLocation(
+        latitude: latitude,
+        longitude: longitude,
+      ),
+      status: SosStatus.active,
+      createdAt: now,
+      updatedAt: now,
+      helpAcceptedBy: [],
+      helpConfirmedBy: [],
+      isPremium: isPremium,
+      expiresAt: expiresAt,
+    );
+
+    // 5. Veritabanına kaydet
+    final callId = await _repository.createSosCall(sosCall);
+    debugPrint('✅ [SOS] Yeni SOS oluşturuldu: $callId');
+
+    // 6. Premium kullanıcılar için konum güncelleme timer'ı başlat
+    if (isPremium) {
+      _startLocationUpdateTimer(callId);
+    }
+
+    // 7. Free kullanıcılar için günlük limit güncelle
+    if (!isPremium) {
+      final prefs = await SharedPreferences.getInstance();
+      final today = DateTime.now().toIso8601String().split('T')[0];
+      await prefs.setString('last_sos_date', today);
+      debugPrint('✅ [SOS] Free kullanıcı - Günlük limit güncellendi: $today');
+    }
+
+    // 8. GRUP ENTEGRASYONU: Premium kullanıcılar için tüm gruplarda durumu "needHelp" yap ve bildirim gönder
+    if (isPremium && userId.isNotEmpty) {
+      await _notifyGroupsAboutSOS(userId, userName, latitude, longitude);
+    }
+
+    return callId;
   }
 
   /// Konum güncelleme timer'ını başlat (3 dakikada bir)
@@ -226,11 +235,17 @@ class SosService {
         _startLocationUpdateTimer(sosCall.id);
       }
       
-      // Süresi dolmuş mu kontrol et (free kullanıcılar için)
-      if (!isPremium && sosCall.expiresAt != null && 
-          DateTime.now().isAfter(sosCall.expiresAt!)) {
-        // Süresi dolmuş, sil
-        await _repository.deleteSosCall(sosCall.id);
+      // Süresi dolmuş mu kontrol et (tüm kullanıcılar için - 1 saat sonra otomatik kapanır)
+      if (sosCall.expiresAt != null && DateTime.now().isAfter(sosCall.expiresAt!)) {
+        // Süresi dolmuş - Premium kullanıcılar için iptal et (geçmişe kaydedilir), Free için sil
+        if (isPremium) {
+          await _repository.cancelSosCall(sosCall.id);
+          debugPrint('⏰ [SOS] Premium kullanıcı - SOS süresi doldu, iptal edildi (geçmişe kaydedildi)');
+        } else {
+          await _repository.deleteSosCall(sosCall.id);
+          debugPrint('⏰ [SOS] Free kullanıcı - SOS süresi doldu, silindi');
+        }
+        _stopLocationUpdateTimer();
         return null;
       }
     }
@@ -268,6 +283,20 @@ class SosService {
   Future<void> cancelSosCall(String callId) async {
     final isPremium = PremiumManager.instance.isPremium;
     
+    // GRUP ENTEGRASYONU: Premium kullanıcılar için durumu "safe" yap
+    String? userId;
+    String? userName;
+    if (isPremium) {
+      userId = PlatformAuthService.userId;
+      if (userId != null && userId.isNotEmpty) {
+        // Aktif SOS çağrısını al (kullanıcı adı için)
+        final activeSosCall = await getActiveSosCall();
+        if (activeSosCall != null && activeSosCall.id == callId) {
+          userName = activeSosCall.userName;
+        }
+      }
+    }
+    
     if (isPremium) {
       // Premium: Sadece status güncelle, veritabanında kalsın (geçmiş için)
       await _repository.cancelSosCall(callId);
@@ -277,12 +306,31 @@ class SosService {
     }
     
     _stopLocationUpdateTimer();
+    
+    // GRUP ENTEGRASYONU: Premium kullanıcılar için gruplarda durumu "safe" yap
+    if (isPremium && userId != null && userId.isNotEmpty && userName != null) {
+      await _notifyGroupsAboutSOSResolved(userId, userName);
+    }
   }
 
   /// SOS çağrısını tamamla
   /// Free kullanıcılar için çağrı silinir, premium kullanıcılar için sadece status güncellenir
   Future<void> completeSosCall(String callId) async {
     final isPremium = PremiumManager.instance.isPremium;
+    
+    // GRUP ENTEGRASYONU: Premium kullanıcılar için durumu "safe" yap
+    String? userId;
+    String? userName;
+    if (isPremium) {
+      userId = PlatformAuthService.userId;
+      if (userId != null && userId.isNotEmpty) {
+        // Aktif SOS çağrısını al (kullanıcı adı için)
+        final activeSosCall = await getActiveSosCall();
+        if (activeSosCall != null && activeSosCall.id == callId) {
+          userName = activeSosCall.userName;
+        }
+      }
+    }
     
     if (isPremium) {
       // Premium: Sadece status güncelle, veritabanında kalsın (geçmiş için)
@@ -293,6 +341,11 @@ class SosService {
     }
     
     _stopLocationUpdateTimer();
+    
+    // GRUP ENTEGRASYONU: Premium kullanıcılar için gruplarda durumu "safe" yap
+    if (isPremium && userId != null && userId.isNotEmpty && userName != null) {
+      await _notifyGroupsAboutSOSResolved(userId, userName);
+    }
   }
 
   /// Yakındaki aktif SOS çağrılarını getir (kullanıcının kendi çağrısı hariç)
@@ -358,16 +411,52 @@ class SosService {
   }
 
   /// Yakındaki aktif SOS çağrılarını dinle (realtime)
+  /// Kullanıcının kendi çağrısını filtreler
   Stream<List<SosCallEntity>> watchNearbySosCalls({
     required double latitude,
     required double longitude,
     double radiusKm = 30.0,
-  }) {
-    return _repository.watchActiveSosCalls(
+  }) async* {
+    // Kullanıcı ID'sini al
+    String? currentUserId;
+    final isPremium = PremiumManager.instance.isPremium;
+    
+    if (isPremium) {
+      currentUserId = PlatformAuthService.userId;
+    } else {
+      currentUserId = await _getOrCreateAnonymousUserId();
+    }
+    
+    // Repository stream'ini dinle ve kendi çağrısını filtrele
+    await for (final sosCalls in _repository.watchActiveSosCalls(
       latitude: latitude,
       longitude: longitude,
       radiusKm: radiusKm,
-    );
+    )) {
+      // Kendi çağrısını filtrele
+      final filteredCalls = currentUserId != null
+          ? sosCalls.where((call) => call.userId != currentUserId).toList()
+          : sosCalls;
+      
+      // Mesafeye göre sırala
+      filteredCalls.sort((a, b) {
+        final distA = Geolocator.distanceBetween(
+          latitude,
+          longitude,
+          a.location.latitude,
+          a.location.longitude,
+        );
+        final distB = Geolocator.distanceBetween(
+          latitude,
+          longitude,
+          b.location.latitude,
+          b.location.longitude,
+        );
+        return distA.compareTo(distB);
+      });
+      
+      yield filteredCalls;
+    }
   }
 
   /// Premium kullanıcılar için geçmiş SOS çağrılarını getir
@@ -386,6 +475,108 @@ class SosService {
 
     // Premium: Tüm çağrıları getir (aktif, tamamlanan, iptal edilen)
     return await _repository.getUserSosCalls(userId);
+  }
+
+  /// GRUP ENTEGRASYONU: SOS gönderildiğinde tüm gruplarda durumu "needHelp" yap ve bildirim gönder
+  Future<void> _notifyGroupsAboutSOS(
+    String userId,
+    String userName,
+    double latitude,
+    double longitude,
+  ) async {
+    try {
+      // Service locator'dan grup servislerini al
+      if (!sl.isRegistered<GroupRepository>()) {
+        debugPrint('⚠️ [SOS] GroupRepository service locator\'da kayıtlı değil, grup bildirimleri gönderilemedi');
+        return;
+      }
+
+      final groupRepository = sl<GroupRepository>();
+      final groups = await groupRepository.getUserGroups(userId);
+
+      if (groups.isEmpty) {
+        debugPrint('ℹ️ [SOS] Kullanıcının hiç grubu yok, grup bildirimi gönderilmedi');
+        return;
+      }
+
+      debugPrint('📢 [SOS] ${groups.length} grupta bildirim gönderiliyor...');
+
+      final safetyService = sl<GroupSafetyStatusService>();
+
+      // Her grup için işlem yap
+      for (final group in groups) {
+        try {
+          // 1. Güvenlik durumunu "needHelp" olarak güncelle
+          await safetyService.reportSafetyStatus(
+            groupId: group.id,
+            memberId: userId,
+            memberName: userName,
+            status: SafetyStatus.needHelp,
+            notifyGroup: true, // Bildirim gönder
+          );
+
+          debugPrint('✅ [SOS] Grup ${group.name}: Durum "needHelp" olarak güncellendi ve bildirim gönderildi');
+        } catch (e) {
+          debugPrint('❌ [SOS] Grup ${group.name} bildirim hatası: $e');
+          // Bir grup hatası diğerlerini etkilemez, devam et
+        }
+      }
+
+      debugPrint('✅ [SOS] Tüm gruplarda bildirim işlemi tamamlandı');
+    } catch (e) {
+      debugPrint('❌ [SOS] Grup entegrasyonu hatası: $e');
+      // Hata olsa bile SOS gönderilmiş sayılır, devam et
+    }
+  }
+
+  /// GRUP ENTEGRASYONU: SOS iptal/tamamlandığında tüm gruplarda durumu "safe" yap ve bildirim gönder
+  Future<void> _notifyGroupsAboutSOSResolved(
+    String userId,
+    String userName,
+  ) async {
+    try {
+      // Service locator'dan grup servislerini al
+      if (!sl.isRegistered<GroupRepository>()) {
+        debugPrint('⚠️ [SOS] GroupRepository service locator\'da kayıtlı değil, grup bildirimleri gönderilemedi');
+        return;
+      }
+
+      final groupRepository = sl<GroupRepository>();
+      final groups = await groupRepository.getUserGroups(userId);
+
+      if (groups.isEmpty) {
+        debugPrint('ℹ️ [SOS] Kullanıcının hiç grubu yok, grup bildirimi gönderilmedi');
+        return;
+      }
+
+      debugPrint('📢 [SOS] ${groups.length} grupta çözüldü bildirimi gönderiliyor...');
+
+      final safetyService = sl<GroupSafetyStatusService>();
+
+      // Her grup için işlem yap
+      for (final group in groups) {
+        try {
+          // 1. Güvenlik durumunu "safe" olarak güncelle
+          await safetyService.reportSafetyStatus(
+            groupId: group.id,
+            memberId: userId,
+            memberName: userName,
+            status: SafetyStatus.safe,
+            notifyGroup: true, // Bildirim gönder
+          );
+
+          debugPrint('✅ [SOS] Grup ${group.name}: Durum "safe" olarak güncellendi ve bildirim gönderildi');
+        } catch (e) {
+          debugPrint('❌ [SOS] Grup ${group.name} bildirim hatası: $e');
+          // Bir grup hatası diğerlerini etkilemez, devam et
+        }
+      }
+
+      debugPrint('✅ [SOS] Tüm gruplarda çözüldü bildirimi tamamlandı');
+    } catch (e) {
+      debugPrint('❌ [SOS] Grup entegrasyonu hatası: $e');
+      // Hata olsa bile devam et
+    }
   }
 
   /// Temizlik

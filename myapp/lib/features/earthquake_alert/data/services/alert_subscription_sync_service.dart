@@ -2,7 +2,8 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../../../core/services/supabase_service.dart';
+// DISABLED: AWS Socket.IO kullanıyoruz - Supabase sync gereksiz
+// import '../../../../core/services/supabase_service.dart';
 import '../../../multi_location/data/repositories/multi_location_repository_impl.dart';
 import '../../../multi_location/data/services/multi_location_service.dart';
 import '../../domain/entities/alert_criteria.dart';
@@ -53,14 +54,17 @@ class AlertSubscriptionSyncService {
         print('🌍 DataSource: $dataSource');
       }
 
-      // SUPABASE: Firestore yerine Supabase kullanıyoruz (maliyet azaltma)
-      // İlk konumu kullan (multi-location desteği gelecekte eklenecek)
+      // DISABLED: AWS Socket.IO kullanıyoruz - Supabase sync gereksiz
+      // Artık direkt Socket.IO ile bildirim alıyoruz, backend'e token göndermeye gerek yok
+      // Kullanıcı kriterleri sadece local'de saklanıyor (AlertCriteriaStorage)
+      
+      // NOT: Eğer gelecekte Supabase'de kullanıcı kriterlerini saklamak istersen,
+      // aşağıdaki kodu tekrar aktif edebilirsin:
+      /*
       final primaryLocation = locations.isNotEmpty ? locations.first : null;
-
       if (primaryLocation != null) {
         final lat = primaryLocation['lat'] as double?;
         final lng = primaryLocation['lng'] as double?;
-
         if (lat != null && lng != null) {
           await SupabaseService.instance.syncAlertSubscription(
             fcmToken: token,
@@ -75,14 +79,15 @@ class AlertSubscriptionSyncService {
           );
         }
       }
+      */
 
       // DISABLED: Topic subscription kaldırıldı - Sadece PostGIS kullanıyoruz
       // Topic yöntemi kullanıcı kriterlerine göre filtreleme yapamaz (magnitude, mesafe)
       // PostGIS sorgusu hem mesafe hem kullanıcı kriterlerini (min_magnitude) kontrol eder
 
       if (kDebugMode) {
-        print('✅ AlertSubscriptionSyncService: Token Firebase\'e kaydedildi!');
-        print('📱 Token: ${token.substring(0, 30)}...');
+        print('✅ AlertSubscriptionSyncService: Kriterler local\'e kaydedildi!');
+        print('📱 AWS Socket.IO kullanılıyor - backend sync gereksiz');
         print(
             '📊 Kayıtlı konumlar: ${locations.map((l) => l['name']).join(', ')}');
       }

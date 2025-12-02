@@ -4,7 +4,7 @@ import '../../../../core/premium/premium_manager.dart';
 import '../../../../core/security/security_status_page.dart';
 import '../../../../shared/widgets/premium_auth_gate.dart';
 import '../../../subscription/presentation/pages/premium_upgrade_page.dart';
-import '../../../sos/presentation/pages/sos_page.dart';
+import '../../../sos/presentation/pages/sos_configuration_page.dart';
 import '../../../advanced_alert/presentation/pages/advanced_alert_page.dart';
 import '../../../group_system/presentation/widgets/modern_groups_list_widget.dart';
 import '../../../group_system/presentation/bloc/group_bloc.dart';
@@ -40,7 +40,7 @@ class _PremiumPageState extends State<PremiumPage> {
   Widget build(BuildContext context) {
     // Eğer sayfa bottom navigation bar'dan açıldıysa (canPop false), X butonu gösterme
     final canPop = Navigator.of(context).canPop();
-    
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Premium'),
@@ -144,17 +144,78 @@ class _PremiumPageState extends State<PremiumPage> {
             ),
           ),
 
-          _buildPremiumFeatureCard(
-            icon: Icons.sos,
-            title: 'SOS Acil Yardım',
-            subtitle: 'Tek tuşla yardım çağrısı',
-            isActive: true,
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => PremiumAuthGate(
-                  featureName: 'SOS Acil Yardım',
-                  child: const SOSPage(),
+          // SOS WIDGET (Dashboard Style)
+          Card(
+            color: Theme.of(context).brightness == Brightness.dark
+                ? Colors.red.shade900.withValues(alpha: 0.3)
+                : Colors.red.shade50,
+            margin: const EdgeInsets.only(bottom: 12),
+            child: InkWell(
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => PremiumAuthGate(
+                    featureName: 'SOS Acil Yardım',
+                    child: const SosConfigurationPage(),
+                  ),
+                ),
+              ),
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 56,
+                      height: 56,
+                      decoration: const BoxDecoration(
+                        color: Colors.red,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.sos,
+                        color: Colors.white,
+                        size: 32,
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'SOS Acil Yardım',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? Colors.red.shade300
+                                  : Colors.red.shade700,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Acil durum bilgilerini düzenle',
+                            style: TextStyle(
+                              fontSize: 14,
+                              color: Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? Colors.grey.shade400
+                                  : Colors.grey.shade600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(
+                      Icons.settings,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? Colors.grey.shade500
+                          : Colors.grey.shade400,
+                      size: 24,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -202,7 +263,6 @@ class _PremiumPageState extends State<PremiumPage> {
               },
             ),
           ),
-
         ],
       ),
     );

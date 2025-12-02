@@ -49,6 +49,7 @@ class AppLifecycleMonitor {
     }
   }
 
+
   /// Uygulama açık ve aktif olduğunda
   Future<void> _onAppResumed() async {
     // Firebase FCM zaten tüm durumlarda çalışıyor (foreground + background)

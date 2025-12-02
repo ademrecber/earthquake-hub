@@ -1,22 +1,28 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart'; // kDebugMode için
 import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:workmanager/workmanager.dart';
-import '../../../../core/services/earthquake_api_service.dart';
+// REMOVED: Unused imports (moved to EarthquakeCheckerService)
+// import 'package:geolocator/geolocator.dart';
+// import '../../../../core/services/earthquake_api_service.dart';
 import '../../../earthquake/domain/entities/earthquake_entity.dart';
 import '../../domain/entities/alert_criteria.dart';
 import '../../domain/entities/earthquake_alert.dart';
 import '../../domain/enums/alert_severity.dart'; // Yeni import
-import '../../../multi_location/data/services/multi_location_service.dart';
-import '../../../multi_location/data/repositories/multi_location_repository_impl.dart';
+// REMOVED: Unused imports
+// import '../../../multi_location/data/services/multi_location_service.dart';
+// import '../../../multi_location/data/repositories/multi_location_repository_impl.dart';
 import 'earthquake_history_service.dart';
 import 'firebase_health_monitor.dart';
+import 'aws_socket_service.dart'; // TURBO: AWS Socket.IO (Render yok, Supabase Edge Function yok!)
+import 'alert_criteria_storage.dart'; // Tutarlılık için
 // CRITICAL: DartPluginRegistrant import'u kaldırıldı - background worker'da gereksiz engine oluşturuyor
 import '../../../notifications/core/notification_context.dart';
 import '../../../notifications/core/notification_engine.dart';
 import '../../../notifications/modules/earthquake_alert_notification_module.dart';
+import 'earthquake_checker_service.dart';
 
 class BackgroundAlertService {
   static const String _taskName = 'earthquake_monitor_task';
@@ -34,7 +40,7 @@ class BackgroundAlertService {
 
   Timer? _monitoringTimer;
   bool _isMonitoring = false;
-  DateTime? _lastLogTime; // Akıllı loglama için
+  // DateTime? _lastLogTime; // REMOVED: Unused
 
   // Callback for monitoring status changes
   VoidCallback? _onStatusChanged;
@@ -44,7 +50,7 @@ class BackgroundAlertService {
     try {
       // Temizlik: Başlangıçta eski taskları temizle
       await Workmanager().cancelAll();
-      
+
       await Workmanager().initialize(
         callbackDispatcher,
         isInDebugMode: false, // WorkManager debug mesajlarını kapat
@@ -77,13 +83,20 @@ class BackgroundAlertService {
       // Firebase çalışmıyor - FALLBACK AKTİF!
       _isMonitoring = true;
 
-      // 30-60 saniyede bir kontrol için OneOffTask chain kullan
-      await _scheduleNextCheck();
+      // TURBO MODE: AWS Socket.IO başlat (Render yok, Supabase Edge Function yok!)
+      // 0-0.5 saniye hedefi: AWS Socket.IO → Flutter → Local Notification
+      await AwsSocketService().start();
 
-      // Start foreground monitoring for immediate response (uygulama açıkken)
-      _startForegroundMonitoring();
+      // POLLING KAPATILDI - Sadece Socket.IO kullanılacak
+      // Kullanıcı isteği: "iki farklı tam erkan aolmamalı"
+      // Socket.IO zaten çalışıyor, polling (30sn) ile duplicate alert oluşmasını engelliyoruz.
 
       _onStatusChanged?.call(); // Notify listeners
+
+      if (kDebugMode) {
+        print(
+            '🚀 Background Service: AWS Socket.IO başlatıldı, Polling devre dışı bırakıldı (Duplicate önleme)');
+      }
 
       // FALLBACK: Earthquake monitoring started - 30-60 saniye aralıkla
     } catch (e) {
@@ -136,7 +149,8 @@ class BackgroundAlertService {
       await Workmanager().registerOneOffTask(
         '${_taskName}_chain', // Sabit unique name
         _taskName,
-        existingWorkPolicy: ExistingWorkPolicy.replace, // Varsa eskisini iptal et
+        existingWorkPolicy:
+            ExistingWorkPolicy.replace, // Varsa eskisini iptal et
         initialDelay: Duration(seconds: delaySeconds),
         constraints: Constraints(
           networkType: NetworkType.connected,
@@ -158,6 +172,9 @@ class BackgroundAlertService {
   /// Stop earthquake monitoring
   Future<void> stopMonitoring() async {
     try {
+      // AWS Socket.IO'yu durdur
+      await AwsSocketService().stop();
+
       // Tüm scheduled task'ları iptal et
       await Workmanager().cancelByUniqueName(_taskName);
       // Tüm one-off task'ları da iptal etmek için pattern kullan
@@ -177,30 +194,6 @@ class BackgroundAlertService {
     }
   }
 
-  /// Start foreground monitoring with timer (FALLBACK)
-  /// Sadece Firebase çalışmıyorsa aktif olur
-  void _startForegroundMonitoring() {
-    _monitoringTimer?.cancel();
-    _monitoringTimer = Timer.periodic(
-      const Duration(seconds: 30), // 30 saniye - FALLBACK (Firebase 15 saniye)
-      (timer) async {
-        // Firebase sağlıklı mı kontrol et
-        final isFirebaseHealthy =
-            await FirebaseHealthMonitor.instance.isFirebaseHealthy();
-        if (isFirebaseHealthy) {
-          // Firebase çalışıyor - FALLBACK'i tamamen durdur (pil için)
-          timer.cancel();
-          await stopMonitoring();
-          await startMonitoring(); // Sadece health check moduna geç
-          return;
-        }
-        // Firebase çalışmıyor - fallback devam et
-        _checkForEarthquakes();
-      },
-    );
-    // FALLBACK: Deprem kontrolü başlatıldı (sadece Firebase çalışmıyorsa)
-  }
-
   /// Check for new earthquakes (public for WorkManager)
   Future<void> checkForEarthquakes() async {
     return _checkForEarthquakes();
@@ -209,209 +202,30 @@ class BackgroundAlertService {
   /// Internal earthquake check method
   Future<void> _checkForEarthquakes() async {
     try {
+      // MODÜLER YAPI: Tüm karmaşık logic EarthquakeCheckerService'e taşındı
+      // Bu servis sadece "Orkestratör" görevi görüyor.
+      final alerts = await EarthquakeCheckerService().checkAndGetAlerts();
+
+      if (alerts.isEmpty) return;
+
       final criteria = await getAlertCriteria();
 
-      // KRİTER KONTROLÜ: Alert aktif mi?
-      if (!criteria.isActive) {
-        return; // Alert kapalıysa hiçbir şey yapma
-      }
-
-      final prefs = await SharedPreferences.getInstance();
-      final lastCheck = DateTime.fromMillisecondsSinceEpoch(
-        prefs.getInt(_lastCheckKey) ?? 0,
-      );
-
-      // Akıllı loglama - sadece dakikada bir log
-      final now = DateTime.now();
-      final shouldLog =
-          _lastLogTime == null || now.difference(_lastLogTime!).inMinutes >= 1;
-
-      if (shouldLog) {
-        // Alert monitor kontrolü
-        _lastLogTime = now;
-      }
-
-      // Get recent earthquakes
-      final earthquakes = await _fetchRecentEarthquakes();
-
-      // Save all earthquakes to history (duplicate kontrolü history service'te)
-      await EarthquakeHistoryService.instance
-          .saveEarthquakesToHistory(earthquakes);
-
-      // ERKEN UYARI: Filter new earthquakes since last check (son 3 dakika içinde - CANLI!)
-      final threeMinutesAgo =
-          DateTime.now().subtract(const Duration(minutes: 3));
-      final newEarthquakes = <EarthquakeEntity>[];
-
-      for (final eq in earthquakes) {
-        // Sadece son 3 dakika içindeki ve daha önce işlenmemiş depremler
-        if (eq.dateTime.isAfter(threeMinutesAgo) &&
-            eq.dateTime.isAfter(lastCheck) &&
-            !(await EarthquakeHistoryService.instance
-                .isEarthquakeProcessed(eq.id))) {
-          newEarthquakes.add(eq);
-        }
-      }
-
-      // Sadece gerçekten yeni ve önemli depremleri işle
-      if (newEarthquakes.isNotEmpty) {
-        // Yeni depremler bulundu
-
-        final significantEarthquakes = newEarthquakes
-            .where(
-              (eq) => eq.magnitude >= criteria.minMagnitude,
-            )
-            .toList();
-
-        if (significantEarthquakes.isNotEmpty) {
-          // Önemli depremler tespit edildi
-          await _processNewEarthquakes(significantEarthquakes, criteria);
-
-          // Mark earthquakes as processed
-          for (final eq in significantEarthquakes) {
-            await EarthquakeHistoryService.instance
-                .markEarthquakeAsProcessed(eq.id);
-          }
-        } else {
-          // Depremler kriterlere uymuyor
-        }
-      } else {
-        if (shouldLog) {
-          // Yeni deprem yok
-        }
+      for (final alert in alerts) {
+        await triggerAlert(alert, criteria);
       }
 
       // Update last check time
+      final prefs = await SharedPreferences.getInstance();
       await prefs.setInt(_lastCheckKey, DateTime.now().millisecondsSinceEpoch);
     } catch (e) {
       // Error checking earthquakes
     }
   }
 
-  /// Fetch recent earthquakes from API
-  /// OPTIMIZE: Merkezi API servisi kullan (cache ile)
-  Future<List<EarthquakeEntity>> _fetchRecentEarthquakes() async {
-    try {
-      final apiService = EarthquakeApiService();
-
-      // Get earthquakes from multiple sources
-      final List<EarthquakeEntity> allEarthquakes = [];
-
-      // AFAD v2 Turkey (CANLI VERİ - ÖNCELİK!)
-      try {
-        final afadV2Earthquakes = await apiService.fetchAfadV2Realtime(
-          minMagnitude: 2.0, // Düşük eşik - tüm depremleri al
-          limit: 30,
-          forceRefresh: true, // Background service için her zaman fresh data
-        );
-        allEarthquakes.addAll(afadV2Earthquakes);
-        // AFAD v2 canlı deprem verisi
-      } catch (e) {
-        // AFAD v2 hatası
-      }
-
-      // AFAD Turkey (Fallback)
-      try {
-        final afadEarthquakes = await apiService.getEarthquakes(
-          minMagnitude: 3.0,
-          country: 'TR',
-          networks: ['AFAD'],
-          forceRefresh: true, // Background service için her zaman fresh data
-        );
-        allEarthquakes.addAll(afadEarthquakes);
-      } catch (e) {
-        // AFAD fallback error
-      }
-
-      // USGS Global
-      try {
-        final usgsEarthquakes = await apiService.getEarthquakes(
-          minMagnitude: 4.0, // Higher threshold for global
-          country: 'GLOBAL',
-          networks: ['USGS'],
-          forceRefresh: true, // Background service için her zaman fresh data
-        );
-        allEarthquakes.addAll(usgsEarthquakes);
-      } catch (e) {
-        // USGS fetch error
-      }
-
-      // Remove duplicates and sort by time
-      final uniqueEarthquakes = <String, EarthquakeEntity>{};
-      for (final eq in allEarthquakes) {
-        final key =
-            '${eq.latitude}_${eq.longitude}_${eq.magnitude}_${eq.dateTime.millisecondsSinceEpoch ~/ 60000}';
-        uniqueEarthquakes[key] = eq;
-      }
-
-      final result = uniqueEarthquakes.values.toList()
-        ..sort((a, b) => b.dateTime.compareTo(a.dateTime));
-
-      return result.take(50).toList(); // Limit to recent 50
-    } catch (e) {
-      // Error fetching earthquakes
-      return [];
-    }
-  }
-
-  /// Process new earthquakes and trigger alerts
-  Future<void> _processNewEarthquakes(
-    List<EarthquakeEntity> earthquakes,
-    AlertCriteria criteria,
-  ) async {
-    try {
-      final userLocations = await _getUserLocations();
-      if (userLocations.isEmpty) return;
-
-      for (final earthquake in earthquakes) {
-        // Check if earthquake meets criteria
-        if (earthquake.magnitude < criteria.minMagnitude) continue;
-
-        // Check distance from user locations
-        for (final location in userLocations) {
-          final distance = Geolocator.distanceBetween(
-                location['lat'],
-                location['lng'],
-                earthquake.latitude,
-                earthquake.longitude,
-              ) /
-              1000; // Convert to km
-
-          if (distance <= criteria.maxDistanceKm) {
-            // Alert tetiklendi
-            // Create alert
-            final alert = EarthquakeAlert(
-              id: '${earthquake.latitude}_${earthquake.longitude}_${earthquake.dateTime.millisecondsSinceEpoch}',
-              earthquake: earthquake,
-              distanceFromUserKm: distance,
-              nearestLocationName: location['name'],
-              alertTime: DateTime.now(),
-              severity:
-                  AlertSeverityExtension.fromMagnitude(earthquake.magnitude),
-              wasNotificationSent: false,
-              wasSoundPlayed: false,
-              wasVibrationTriggered: false,
-              timestamp: DateTime.now(),
-              message:
-                  AlertSeverityExtension.fromMagnitude(earthquake.magnitude)
-                      .displayName,
-            );
-
-            // Trigger alert
-            await triggerAlert(alert, criteria);
-
-            // Save to history
-            await _saveAlertToHistory(alert);
-
-            // Alert tamamlandı
-            break; // Only alert once per earthquake
-          }
-        }
-      }
-    } catch (e) {
-      // Error processing earthquakes
-    }
-  }
+  /// REMOVED: Logic moved to EarthquakeCheckerService
+  // Future<List<EarthquakeEntity>> _fetchRecentEarthquakes() ...
+  // Future<void> _processNewEarthquakes(...) ...
+  // Future<List<Map<String, dynamic>>> _getUserLocations() ...
 
   /// Trigger alert notifications
   Future<void> triggerAlert(
@@ -421,14 +235,16 @@ class BackgroundAlertService {
   }) async {
     try {
       final isForeground = _isAppInForeground();
+      // CRITICAL FIX: alert.id kullan (multi-location için - her konum için ayrı alert)
+      // alert.earthquake.id kullanırsak, sadece ilk konum için bildirim gönderilir!
       final isProcessed = await EarthquakeHistoryService.instance
-          .isEarthquakeProcessed(alert.earthquake.id);
+          .isEarthquakeProcessed(alert.id);
       if (isProcessed) {
         return; // Already processed - don't send alert again
       }
 
       await EarthquakeHistoryService.instance
-          .markEarthquakeAsProcessed(alert.earthquake.id);
+          .markEarthquakeAsProcessed(alert.id);
 
       await NotificationEngine.instance.dispatchPayload(
         EarthquakeAlertNotificationModule.moduleType,
@@ -498,51 +314,8 @@ class BackgroundAlertService {
     }
   }
 
-  /// Get user locations from multi-location service
-  Future<List<Map<String, dynamic>>> _getUserLocations() async {
-    try {
-      final multiLocationService =
-          MultiLocationService(MultiLocationRepositoryImpl());
-      final activeLocations = await multiLocationService.getActiveLocations();
-
-      // Aktif konumlar kontrolü
-
-      if (activeLocations.isEmpty) {
-        // Fallback konum kullanılıyor
-        // Fallback: SharedPreferences konumu
-        final prefs = await SharedPreferences.getInstance();
-        final lat = prefs.getDouble('user_latitude');
-        final lng = prefs.getDouble('user_longitude');
-        final address = prefs.getString('user_address');
-
-        if (lat != null && lng != null) {
-          // Fallback konum: $address
-          return [
-            {
-              'lat': lat,
-              'lng': lng,
-              'name': address ?? 'Mevcut Konum',
-            }
-          ];
-        }
-        return [];
-      }
-
-      final result = activeLocations
-          .map((l) => {
-                'lat': l.latitude,
-                'lng': l.longitude,
-                'name': l.name,
-              })
-          .toList();
-
-      // Final monitoring konumları
-      return result;
-    } catch (e) {
-      // Konum alma hatası
-      return [];
-    }
-  }
+  /// REMOVED: Logic moved to EarthquakeCheckerService
+  // _getUserLocations() ...
 
   /// Save alert to history
   Future<void> _saveAlertToHistory(EarthquakeAlert alert) async {
@@ -564,19 +337,12 @@ class BackgroundAlertService {
     }
   }
 
-  /// Get alert criteria
+  /// Get alert criteria - AlertCriteriaStorage kullan (tutarlılık için)
   Future<AlertCriteria> getAlertCriteria() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final criteriaJson = prefs.getString(_alertCriteriaKey);
-
-      if (criteriaJson != null) {
-        return AlertCriteria.fromJson(json.decode(criteriaJson));
-      }
-
-      return AlertCriteria.defaultCriteria;
+      return await AlertCriteriaStorage.load();
     } catch (e) {
-      // Error getting alert criteria
+      // Error getting alert criteria - fallback to default
       return AlertCriteria.defaultCriteria;
     }
   }
@@ -642,7 +408,7 @@ void callbackDispatcher() {
   } catch (e) {
     // Initialization failed - continue anyway
   }
-  
+
   Workmanager().executeTask((task, inputData) async {
     try {
       if (task.startsWith(BackgroundAlertService.taskName)) {

@@ -7,9 +7,9 @@ import 'base_map_widget.dart';
 import 'earthquake_marker.dart';
 import 'distance_circles.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
 import 'dart:async';
 import 'dart:math';
+import '../../../features/earthquake_alert/data/services/alert_criteria_storage.dart';
 
 class LiveEarthquakeOverlay extends StatefulWidget {
   final double height;
@@ -232,27 +232,35 @@ class _LiveEarthquakeOverlayState extends State<LiveEarthquakeOverlay> {
     return null;
   }
 
+  // Haversine formülü ile gerçek mesafe hesaplama (km)
   double _calculateDistance(
       double lat1, double lon1, double lat2, double lon2) {
-    return ((lat1 - lat2).abs() + (lon1 - lon2).abs());
+    const double earthRadius = 6371.0; // km
+    final double dLat = _toRadians(lat2 - lat1);
+    final double dLon = _toRadians(lon2 - lon1);
+    
+    final double a = sin(dLat / 2) * sin(dLat / 2) +
+        cos(_toRadians(lat1)) * cos(_toRadians(lat2)) *
+        sin(dLon / 2) * sin(dLon / 2);
+    
+    final double c = 2 * asin(sqrt(a));
+    return earthRadius * c;
   }
   
-  // Kullanıcı alert kriterlerini al
+  double _toRadians(double degrees) => degrees * (pi / 180);
+  
+  // Kullanıcı alert kriterlerini al - AlertCriteriaStorage kullan (tutarlılık için)
   Future<dynamic> _getAlertCriteria() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final criteriaJson = prefs.getString('alert_criteria');
-      if (criteriaJson != null) {
-        final criteria = json.decode(criteriaJson);
-        return {
-          'minMagnitude': criteria['minMagnitude'] ?? 3.0,
-          'maxDistanceKm': criteria['maxDistanceKm'] ?? 100.0,
-        };
-      }
+      final criteria = await AlertCriteriaStorage.load();
+      return {
+        'minMagnitude': criteria.minMagnitude,
+        'maxDistanceKm': criteria.maxDistanceKm,
+      };
     } catch (e) {
-      // Error getting criteria
+      // Error getting criteria - fallback to default
+      return {'minMagnitude': 3.0, 'maxDistanceKm': 100.0};
     }
-    return {'minMagnitude': 3.0, 'maxDistanceKm': 100.0};
   }
   
   // Kullanıcı konumlarına göre filtrele

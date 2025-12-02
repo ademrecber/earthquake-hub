@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import '../../domain/entities/emergency_guide_entity.dart';
+import '../../../safe_areas/domain/entities/safe_area_entity.dart';
 
 class SafeAreasWidget extends StatelessWidget {
   final List<SafeAreaEntity> safeAreas;

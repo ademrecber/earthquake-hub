@@ -49,6 +49,10 @@ app.*.map.json
 .env.local
 .env.*.local
 
+# Android local.properties (GÜVENLİK - API key'ler burada!)
+android/local.properties
+android/app/local.properties
+
 # Node modules (çok büyük, npm install ile yüklenir)
 node_modules/
 package-lock.json

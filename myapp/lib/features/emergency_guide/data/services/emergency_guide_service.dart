@@ -1,5 +1,9 @@
 import 'dart:math';
-import '../../domain/entities/emergency_guide_entity.dart';
+import 'package:flutter/foundation.dart';
+import '../../domain/entities/emergency_guide_entity.dart' hide SafeAreaEntity;
+import '../../../safe_areas/domain/repositories/safe_area_repository.dart';
+import '../../../safe_areas/domain/entities/safe_area_entity.dart';
+import '../../../../core/services/service_locator.dart';
 
 class EmergencyGuideService {
   static List<EmergencyGuideEntity> getEmergencyGuides() {
@@ -78,8 +82,54 @@ class EmergencyGuideService {
     ];
   }
 
-  static List<SafeAreaEntity> getSafeAreas(double userLat, double userLon) {
-    // İstanbul örnek güvenli alanları
+  /// Get nearby safe areas using real repository (Google Places API + OpenStreetMap)
+  /// 
+  /// Returns empty list if repository is not available or on error
+  static Future<List<SafeAreaEntity>> getSafeAreas(
+    double userLat,
+    double userLon, {
+    double radiusKm = 5.0,
+  }) async {
+    try {
+      // Check if SafeAreaRepository is registered
+      if (!sl.isRegistered<SafeAreaRepository>()) {
+        if (kDebugMode) {
+          debugPrint('⚠️ [EmergencyGuide] SafeAreaRepository not registered, returning empty list');
+        }
+        return _getFallbackSafeAreas(userLat, userLon);
+      }
+
+      // Get repository from service locator
+      final repository = sl<SafeAreaRepository>();
+
+      // Fetch real safe areas from Google Places API + OpenStreetMap
+      final safeAreas = await repository.getNearbySafeAreas(
+        latitude: userLat,
+        longitude: userLon,
+        radiusKm: radiusKm,
+      );
+
+      if (kDebugMode) {
+        debugPrint('✅ [EmergencyGuide] ${safeAreas.length} güvenli alan bulundu (Google Places + OpenStreetMap)');
+      }
+
+      // Return real data (already sorted by distance)
+      return safeAreas;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('❌ [EmergencyGuide] getSafeAreas hatası: $e');
+      }
+      // On error, return fallback data
+      return _getFallbackSafeAreas(userLat, userLon);
+    }
+  }
+
+  /// Fallback: İstanbul örnek güvenli alanları (repository yoksa veya hata durumunda)
+  static List<SafeAreaEntity> _getFallbackSafeAreas(double userLat, double userLon) {
+    if (kDebugMode) {
+      debugPrint('📋 [EmergencyGuide] Fallback safe areas kullanılıyor (İstanbul örnekleri)');
+    }
+
     final areas = [
       SafeAreaEntity(
         id: 'taksim_gezi',
@@ -91,6 +141,7 @@ class EmergencyGuideService {
         distanceKm: _calculateDistance(userLat, userLon, 41.0370, 28.9857),
         capacity: 5000,
         isOpen24h: true,
+        source: 'fallback',
       ),
       SafeAreaEntity(
         id: 'sultanahmet_square',
@@ -102,6 +153,7 @@ class EmergencyGuideService {
         distanceKm: _calculateDistance(userLat, userLon, 41.0058, 28.9784),
         capacity: 3000,
         isOpen24h: true,
+        source: 'fallback',
       ),
       SafeAreaEntity(
         id: 'gulhane_park',
@@ -113,6 +165,7 @@ class EmergencyGuideService {
         distanceKm: _calculateDistance(userLat, userLon, 41.0115, 28.9815),
         capacity: 2000,
         isOpen24h: true,
+        source: 'fallback',
       ),
       SafeAreaEntity(
         id: 'besiktas_park',
@@ -124,6 +177,7 @@ class EmergencyGuideService {
         distanceKm: _calculateDistance(userLat, userLon, 41.0422, 29.0067),
         capacity: 1500,
         isOpen24h: true,
+        source: 'fallback',
       ),
       SafeAreaEntity(
         id: 'kadikoy_square',
@@ -135,6 +189,7 @@ class EmergencyGuideService {
         distanceKm: _calculateDistance(userLat, userLon, 40.9908, 29.0248),
         capacity: 2500,
         isOpen24h: true,
+        source: 'fallback',
       ),
     ];
 

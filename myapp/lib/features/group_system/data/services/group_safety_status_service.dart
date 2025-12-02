@@ -52,16 +52,23 @@ class GroupSafetyStatusService {
       }
 
       // Güvenlik durumunu kaydet
-      await _repository.reportSafetyStatus(
-        groupId: groupId,
-        memberId: memberId,
-        memberName: memberName,
-        status: status,
-        earthquakeId: earthquakeId,
-        latitude: latitude,
-        longitude: longitude,
-        address: address,
-      );
+      try {
+        await _repository.reportSafetyStatus(
+          groupId: groupId,
+          memberId: memberId,
+          memberName: memberName,
+          status: status,
+          earthquakeId: earthquakeId,
+          latitude: latitude,
+          longitude: longitude,
+          address: address,
+        );
+      } catch (e) {
+        if (kDebugMode) {
+          print('⚠️ Safety status record hatası (Foreign Key olabilir): $e');
+        }
+        // Foreign key hatası olsa bile grup üyesinin durumunu güncellemeye devam et
+      }
 
       // Grup üyelerine bildirim gönder
       if (notifyGroup) {

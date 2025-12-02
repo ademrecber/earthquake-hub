@@ -1,25 +1,7 @@
 {
-  "name": "emsc-listener",
+  "name": "supabase-migrations",
   "version": "1.0.0",
-  "description": "EMSC WebSocket listener for Supabase Edge Function - 1 saniye gecikme hedefi",
-  "main": "scripts/emsc-listener.js",
-  "scripts": {
-    "start": "node scripts/emsc-listener.js",
-    "dev": "nodemon scripts/emsc-listener.js"
-  },
-  "engines": {
-    "node": ">=18.0.0",
-    "npm": ">=9.0.0"
-  },
-  "dependencies": {
-    "ws": "^8.18.0",
-    "axios": "^1.7.7"
-  },
-  "devDependencies": {
-    "nodemon": "^3.1.0"
-  },
-  "engines": {
-    "node": ">=18.0.0"
-  }
+  "description": "Supabase migrations and functions",
+  "private": true
 }
 

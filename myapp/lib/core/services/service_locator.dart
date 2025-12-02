@@ -3,7 +3,6 @@ import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/foundation.dart';
 
-import 'notification_service.dart';
 import 'location_service.dart';
 import '../premium/premium_manager.dart';
 import '../../features/earthquake/earthquake_injection.dart';
@@ -48,7 +47,20 @@ Future<void> setupServiceLocator() async {
     // External
     final sharedPreferences = await SharedPreferences.getInstance();
     sl.registerLazySingleton(() => sharedPreferences);
-    sl.registerLazySingleton(() => Dio());
+
+    // Dio - Optimize edilmiş (Hızlı fail, hızlı retry)
+    sl.registerLazySingleton(() {
+      final dio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 5), // 5 saniye (hızlı bağlan)
+          receiveTimeout:
+              const Duration(seconds: 10), // 10 saniye (cevap bekle)
+          sendTimeout: const Duration(seconds: 5), // 5 saniye (veri gönder)
+        ),
+      );
+      // Gerekirse Interceptor ekle
+      return dio;
+    });
 
     // Earthquake Module
     await setupEarthquakeModule();
@@ -82,10 +94,9 @@ Future<void> setupServiceLocator() async {
     }
 
     // Services
-
-    sl.registerLazySingleton<NotificationService>(
-      () => NotificationService(),
-    );
+    // sl.registerLazySingleton<NotificationService>(
+    //   () => NotificationService(),
+    // );
 
     sl.registerLazySingleton<LocationService>(
       () => LocationService(),

@@ -145,7 +145,7 @@ class _ModernGroupsListWidgetState extends State<ModernGroupsListWidget> {
               // Groups List
               Flexible(
                 child: ListView.builder(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                   shrinkWrap: true,
                   itemCount: state.groups.length,
                   itemBuilder: (context, index) {
@@ -314,23 +314,24 @@ class _ModernGroupsListWidgetState extends State<ModernGroupsListWidget> {
 
   Widget _buildEmptyState(BuildContext context, ThemeData theme) {
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                color: Colors.blue.shade50,
-                shape: BoxShape.circle,
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(24),
+                decoration: BoxDecoration(
+                  color: Colors.blue.shade50,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.group_add,
+                  size: 64,
+                  color: Colors.blue.shade300,
+                ),
               ),
-              child: Icon(
-                Icons.group_add,
-                size: 64,
-                color: Colors.blue.shade300,
-              ),
-            ),
             const SizedBox(height: 24),
             Text(
               'Henüz Grup Yok',
@@ -359,7 +360,7 @@ class _ModernGroupsListWidgetState extends State<ModernGroupsListWidget> {
           ],
         ),
       ),
-    );
+    ));
   }
 
   void _createNewGroup(BuildContext context) {

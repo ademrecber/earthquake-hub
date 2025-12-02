@@ -82,15 +82,16 @@ Future<void> checkForNewEarthquakesInBackground(
           .isEarthquakeProcessed(earthquake.id);
       if (isProcessed) continue;
 
-      // Check distance from user locations
-      for (final location in userLocations) {
-        // ERKEN UYARI: 3 dakikadan eski depremler için bildirim gönderme
-        final ageMinutes =
-            DateTime.now().difference(earthquake.dateTime).inMinutes;
-        if (ageMinutes > 3) {
-          continue;
-        }
+      // MULTI-LOCATION: Her konum için ayrı ayrı kontrol et ve bildirim gönder
+      // Kullanıcı farklı konumlar için (kardeş, dede, kendisi) ayrı bildirim almak istiyor
+      // ERKEN UYARI: 3 dakikadan eski depremler için bildirim gönderme
+      final ageMinutes =
+          DateTime.now().difference(earthquake.dateTime).inMinutes;
+      if (ageMinutes > 3) {
+        continue; // Bu deprem çok eski, atla
+      }
 
+      for (final location in userLocations) {
         final distance = Geolocator.distanceBetween(
               location['lat'],
               location['lng'],
@@ -99,10 +100,11 @@ Future<void> checkForNewEarthquakesInBackground(
             ) /
             1000; // Convert to km
 
+        // Bu konum için kriterlere uyuyor mu?
         if (distance <= criteria.maxDistanceKm) {
-          // Create alert
+          // Create alert - Her konum için unique ID
           final alert = EarthquakeAlert(
-            id: '${earthquake.id}_${earthquake.dateTime.millisecondsSinceEpoch}',
+            id: '${earthquake.id}_${earthquake.dateTime.millisecondsSinceEpoch}_${location['name']}',
             earthquake: earthquake,
             distanceFromUserKm: distance,
             nearestLocationName: location['name'],
@@ -116,6 +118,17 @@ Future<void> checkForNewEarthquakesInBackground(
             message:
                 'M${earthquake.magnitude} deprem ${location['name']} yakınında',
           );
+
+          // CRITICAL FIX: Duplicate kontrolü - alert.id bazlı (multi-location için)
+          final isProcessed = await EarthquakeHistoryService.instance
+              .isEarthquakeProcessed(alert.id);
+          if (isProcessed) {
+            continue; // Already processed - skip this location
+          }
+
+          // Mark as processed immediately to prevent duplicates
+          await EarthquakeHistoryService.instance
+              .markEarthquakeAsProcessed(alert.id);
 
           // MERKEZI: NotificationEngine kullanarak merkezi bildirim sistemi ile entegre
           // Bu sayede hem push notification hem de full-screen alert gösterilir
@@ -157,26 +170,25 @@ Future<void> checkForNewEarthquakesInBackground(
             }
           }
 
-          try {
-            await EarthquakeHistoryService.instance
-                .saveEarthquakesToHistory([earthquake]);
-          } catch (e) {
-            // History save failed - continue silently
-          }
-
-          // Mark as processed
-          await EarthquakeHistoryService.instance
-              .markEarthquakeAsProcessed(earthquake.id);
-
-          // Update notification
+          // Update notification (son bildirim için)
           service.invoke('update', {
             'title': '🚨 YENİ DEPREM!',
             'content':
-                'M${earthquake.magnitude} - ${earthquake.location} (${distance.toStringAsFixed(1)}km)',
+                'M${earthquake.magnitude} - ${earthquake.location} (${location['name']}: ${distance.toStringAsFixed(1)}km)',
           });
 
-          break; // Only alert once per earthquake
+          // break KALDIRILDI - her konum için ayrı bildirim gönderilmeli
         }
+      }
+
+      // Deprem işlendi - history'ye kaydet (bir kez)
+      // NOT: Duplicate kontrolü artık alert.id bazlı yapılıyor (her konum için ayrı)
+      // Bu yüzden earthquake.id bazlı markEarthquakeAsProcessed kaldırıldı
+      try {
+        await EarthquakeHistoryService.instance
+            .saveEarthquakesToHistory([earthquake]);
+      } catch (e) {
+        // History save failed - continue silently
       }
     }
 

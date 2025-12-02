@@ -1,15 +1,25 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:dio/dio.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter/foundation.dart';
 
 import 'firebase_fcm_service.dart';
 import 'websocket_service.dart';
 import '../../../earthquake_alert/data/services/alert_notification_service.dart';
+import '../../../earthquake_alert/data/services/alert_criteria_storage.dart';
+import '../../../earthquake_alert/data/services/earthquake_history_service.dart';
+import '../../../earthquake_alert/data/services/aws_socket_service.dart';
+import '../../../multi_location/data/services/multi_location_service.dart';
+import '../../../multi_location/data/repositories/multi_location_repository_impl.dart';
+import '../../../../core/services/service_locator.dart';
 
+/// Background service for earthquake monitoring
+/// CRITICAL: Must be annotated for native code access
+@pragma('vm:entry-point')
 class EnhancedBackgroundService {
   static final EnhancedBackgroundService _instance =
       EnhancedBackgroundService._internal();
@@ -19,27 +29,63 @@ class EnhancedBackgroundService {
   final Dio _dio = Dio();
   Timer? _pollingTimer;
   StreamSubscription? _webSocketSubscription;
+  AwsSocketService? _awsSocketService;
   bool _isRunning = false;
 
   Future<void> initialize() async {
-    // Temporarily disabled due to notification channel issues
-    // Will be re-enabled after fixing notification channel configuration
-    // await FlutterBackgroundService().configure(
-    //   androidConfiguration: AndroidConfiguration(
-    //     onStart: onStart,
-    //     autoStart: false, // Disabled to avoid notification crashes
-    //     isForegroundMode: true,
-    //     notificationChannelId: 'earthquake_background',
-    //     initialNotificationTitle: 'Earthquake Hub',
-    //     initialNotificationContent: 'Deprem takibi aktif',
-    //     foregroundServiceNotificationId: 888,
-    //   ),
-    //   iosConfiguration: IosConfiguration(
-    //     autoStart: false, // Disabled to avoid notification crashes
-    //     onForeground: onStart,
-    //     onBackground: onIosBackground,
-    //   ),
-    // );
+    // CRITICAL FIX: Create notification channel BEFORE configuring service
+    // Android 12+ requires notification channel to exist before starting foreground service
+    await _createNotificationChannel();
+    
+    // CRITICAL FIX: Background service'i aktif et - AWS Socket.IO için gerekli
+    await FlutterBackgroundService().configure(
+      androidConfiguration: AndroidConfiguration(
+        onStart: onStart,
+        autoStart: true, // Otomatik başlat (background/terminated için)
+        isForegroundMode: true,
+        notificationChannelId: 'earthquake_background',
+        initialNotificationTitle: 'Earthquake Hub',
+        initialNotificationContent: 'Deprem takibi aktif',
+        foregroundServiceNotificationId: 888,
+      ),
+      iosConfiguration: IosConfiguration(
+        autoStart: true, // Otomatik başlat (background/terminated için)
+        onForeground: onStart,
+        onBackground: onIosBackground,
+      ),
+    );
+  }
+
+  /// Create notification channel for foreground service
+  /// CRITICAL: Must be called before starting foreground service on Android 12+
+  Future<void> _createNotificationChannel() async {
+    try {
+      final flutterLocalNotificationsPlugin = FlutterLocalNotificationsPlugin();
+      
+      const androidChannel = AndroidNotificationChannel(
+        'earthquake_background',
+        'Deprem Takibi',
+        description: 'Arka planda deprem takibi servisi',
+        importance: Importance.low, // Foreground service için low yeterli
+        playSound: false,
+        enableVibration: false,
+        showBadge: false,
+      );
+
+      await flutterLocalNotificationsPlugin
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>()
+          ?.createNotificationChannel(androidChannel);
+          
+      if (kDebugMode) {
+        print('✅ [EnhancedBackgroundService] Notification channel created');
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        print('⚠️ [EnhancedBackgroundService] Failed to create notification channel: $e');
+      }
+      // Continue anyway - channel might already exist
+    }
   }
 
   @pragma('vm:entry-point')
@@ -50,6 +96,7 @@ class EnhancedBackgroundService {
 
   @pragma('vm:entry-point')
   static Future<bool> onIosBackground(ServiceInstance service) async {
+    // iOS background handler - minimal implementation
     return true;
   }
 
@@ -58,21 +105,48 @@ class EnhancedBackgroundService {
 
     // Initialize services
     await FirebaseFCMService.instance.initialize();
-    final webSocketService = WebSocketService();
     final alertService = AlertNotificationService();
+    await alertService.initialize(); // CRITICAL: Notification service'i initialize et
 
-    // Start WebSocket connection
-    await webSocketService.connect();
+    // CRITICAL FIX: AWS Socket.IO'yu background isolate'te başlat
+    // Bu sayede background/terminated'da da çalışır
+    try {
+      _awsSocketService = AwsSocketService();
+      await _awsSocketService!.start();
+      
+      // Update service notification
+      service.invoke('update', {
+        'title': 'Earthquake Hub',
+        'content': 'AWS Socket.IO bağlı - Deprem takibi aktif',
+      });
+    } catch (e) {
+      // AWS Socket.IO başlatma hatası - fallback polling kullan
+      service.invoke('update', {
+        'title': 'Earthquake Hub',
+        'content': 'AWS Socket.IO hatası - Polling modu',
+      });
+    }
 
-    // Listen to WebSocket earthquakes
-    _webSocketSubscription = webSocketService.earthquakeStream.listen((data) {
-      _processEarthquakeData(data, alertService);
-    });
+    // Fallback: WebSocket connection (eski sistem - AWS Socket.IO çalışmazsa)
+    final webSocketService = WebSocketService();
+    try {
+      await webSocketService.connect();
+      _webSocketSubscription = webSocketService.earthquakeStream.listen((data) {
+        _processEarthquakeData(data, alertService);
+      });
+    } catch (e) {
+      // WebSocket hatası - AWS Socket.IO zaten çalışıyor
+    }
 
-    // Fallback polling every 15 seconds (daha hızlı gerçek zamanlı)
-    _pollingTimer = Timer.periodic(const Duration(seconds: 15), (timer) async {
+    // Fallback polling every 30 seconds (AWS Socket.IO çalışmazsa)
+    _pollingTimer = Timer.periodic(const Duration(seconds: 30), (timer) async {
       if (!_isRunning) {
         timer.cancel();
+        return;
+      }
+
+      // AWS Socket.IO çalışıyorsa polling'e gerek yok
+      if (_awsSocketService?.isConnected == true) {
         return;
       }
 
@@ -178,14 +252,12 @@ class EnhancedBackgroundService {
   Future<void> _processEarthquakeData(
       Map<String, dynamic> data, AlertNotificationService alertService) async {
     try {
-      // Get user alert criteria
-      final prefs = await SharedPreferences.getInstance();
-      final criteriaJson = prefs.getString('alert_criteria');
-      if (criteriaJson == null) return;
-
-      final criteria = jsonDecode(criteriaJson);
-      final minMagnitude = criteria['minimumMagnitude'] ?? 4.0;
-      final maxDistance = criteria['maxDistance'] ?? 100.0;
+      // Get user alert criteria - AlertCriteriaStorage kullan (tutarlılık için)
+      final criteria = await AlertCriteriaStorage.load();
+      if (!criteria.isActive) return;
+      
+      final minMagnitude = criteria.minMagnitude;
+      final maxDistanceKm = criteria.maxDistanceKm;
 
       // Extract earthquake info
       final magnitude = (data['magnitude'] ?? data['mag'] ?? 0.0).toDouble();
@@ -195,35 +267,76 @@ class EnhancedBackgroundService {
       // Check magnitude threshold
       if (magnitude < minMagnitude) return;
 
-      // Check if already processed
-      final earthquakeId = '${latitude}_${longitude}_$magnitude';
-      final processedIds = prefs.getStringList('processed_earthquakes') ?? [];
-      if (processedIds.contains(earthquakeId)) return;
+      // CRITICAL: EarthquakeHistoryService ile duplicate kontrolü (tutarlılık için)
+      // Her konum için unique alert ID oluştur (multi-location desteği)
+      final alertId = '${latitude}_${longitude}_${magnitude}_${DateTime.now().millisecondsSinceEpoch}';
+      final isProcessed = await EarthquakeHistoryService.instance
+          .isEarthquakeProcessed(alertId);
+      if (isProcessed) return;
+      
+      // Mark as processed immediately
+      await EarthquakeHistoryService.instance
+          .markEarthquakeAsProcessed(alertId);
 
-      // Check distance to user locations
-      final userLocations = prefs.getStringList('user_locations') ?? [];
+      // MULTI-LOCATION: Tüm aktif konumları kontrol et
+      List<Map<String, dynamic>> userLocations = [];
+      try {
+        // Service locator'dan MultiLocationService al
+        MultiLocationService? multiLocationService;
+        try {
+          multiLocationService = sl<MultiLocationService>();
+        } catch (e) {
+          // Service locator'da yoksa yeni oluştur (fallback)
+          multiLocationService = MultiLocationService(MultiLocationRepositoryImpl());
+        }
+        
+        final activeLocations = await multiLocationService.getActiveLocations();
+        if (activeLocations.isNotEmpty) {
+          userLocations = activeLocations
+              .map((l) => {
+                    'lat': l.latitude,
+                    'lng': l.longitude,
+                    'name': l.name,
+                  })
+              .toList();
+        }
+      } catch (e) {
+        // MultiLocationService hatası - eski sisteme fallback
+      }
+      
+      // Fallback: Eğer aktif konum yoksa SharedPreferences'ten eski konumu kullan
+      if (userLocations.isEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+        final userLat = prefs.getDouble('user_latitude');
+        final userLng = prefs.getDouble('user_longitude');
+        if (userLat != null && userLng != null) {
+          userLocations = [
+            {'lat': userLat, 'lng': userLng, 'name': 'Mevcut Konum'}
+          ];
+        }
+      }
+      
+      if (userLocations.isEmpty) {
+        return; // Konum yok
+      }
+      
+      // Her konum için mesafe kontrolü
       bool isNearby = false;
-
-      for (final locationJson in userLocations) {
-        final location = jsonDecode(locationJson);
+      for (final location in userLocations) {
         final distance = _calculateDistance(
           latitude,
           longitude,
-          location['latitude'],
-          location['longitude'],
+          location['lat'] as double,
+          location['lng'] as double,
         );
 
-        if (distance <= maxDistance) {
+        if (distance <= maxDistanceKm) {
           isNearby = true;
           break;
         }
       }
 
       if (!isNearby) return;
-
-      // Mark as processed
-      processedIds.add(earthquakeId);
-      await prefs.setStringList('processed_earthquakes', processedIds);
 
       // Send FCM notification
       await FirebaseFCMService.instance.sendEarthquakeAlert({
@@ -260,6 +373,7 @@ class EnhancedBackgroundService {
     _isRunning = false;
     _pollingTimer?.cancel();
     _webSocketSubscription?.cancel();
+    _awsSocketService?.stop(); // CRITICAL: AWS Socket.IO'yu durdur
     WebSocketService().disconnect();
   }
 

@@ -1,7 +1,13 @@
 import '../../core/premium/premium_manager.dart';
 
+/// @deprecated Bu dosya artık kullanılmıyor.
+/// Gerçek grup yönetimi `group_system/domain/repositories/group_repository.dart` ve
+/// `group_system/data/repositories/group_repository_impl.dart` içinde yapılıyor.
+/// Bu dosya eski bir placeholder ve silinebilir.
+/// 
 /// Grup Sistemi - Aile/arkadaş grupları
 /// PROJECT_PLAN.md: Premium Features - Grup Sistemi
+@Deprecated('Use GroupRepository instead. This file will be removed in the future.')
 class GroupService {
   
   /// Yeni grup oluştur

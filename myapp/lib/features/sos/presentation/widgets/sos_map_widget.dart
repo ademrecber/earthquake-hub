@@ -86,28 +86,24 @@ class _SosMapWidgetState extends State<SosMapWidget> {
               style: TextStyle(fontSize: 18, color: Colors.grey),
             ),
             const SizedBox(height: 24),
-            BlocProvider(
-              create: (context) => sosLocator<SosBloc>()
-                ..add(LoadActiveSosCall()),
-              child: ElevatedButton.icon(
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => BlocProvider(
-                        create: (context) => sosLocator<SosBloc>()
-                          ..add(LoadActiveSosCall()),
-                        child: const SosMainPage(),
-                      ),
+            ElevatedButton.icon(
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => BlocProvider(
+                      create: (context) => sosLocator<SosBloc>()
+                        ..add(LoadActiveSosCall()),
+                      child: const SosMainPage(),
                     ),
-                  );
-                },
-                icon: const Icon(Icons.sos),
-                label: const Text('SOS Çağrısı Gönder'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
-                ),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.sos),
+              label: const Text('SOS Çağrısı Gönder'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red,
+                foregroundColor: Colors.white,
               ),
             ),
           ],

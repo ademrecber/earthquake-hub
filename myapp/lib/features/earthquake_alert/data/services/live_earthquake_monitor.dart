@@ -12,6 +12,7 @@ import 'alert_notification_service.dart';
 import '../../../multi_location/data/services/multi_location_service.dart';
 import '../../../multi_location/data/repositories/multi_location_repository_impl.dart';
 import 'earthquake_history_service.dart';
+import 'alert_criteria_storage.dart';
 import '../../../notifications/core/notification_engine.dart';
 import '../../../notifications/core/notification_context.dart';
 import '../../../notifications/modules/earthquake_alert_notification_module.dart';
@@ -213,12 +214,13 @@ class LiveEarthquakeMonitor {
       // Kullanıcının konumuna göre API seç (otomatik)
       final userLocations = await _getUserLocations();
       final dataSource = await _determineDataSource(userLocations);
+      final criteria = await AlertCriteriaStorage.load(); // CRITICAL FIX: Kullanıcı kriterlerini yükle
 
       // AFAD v2 - Türkiye için
       if (dataSource == 'AFAD' || dataSource == 'AUTO') {
         try {
           final afadEarthquakes = await apiService.fetchAfadV2Realtime(
-            minMagnitude: 2.0,
+            minMagnitude: criteria.minMagnitude, // CRITICAL FIX: Kullanıcı kriterlerini kullan
             limit: 50,
             forceRefresh: true, // Live monitor için her zaman fresh data
           );
@@ -232,7 +234,7 @@ class LiveEarthquakeMonitor {
       if (dataSource == 'USGS' || dataSource == 'AUTO') {
         try {
           final usgsEarthquakes = await apiService.getEarthquakes(
-            minMagnitude: 2.0,
+            minMagnitude: criteria.minMagnitude, // CRITICAL FIX: Kullanıcı kriterlerini kullan
             country: userLocations.isNotEmpty &&
                     _isTurkey(
                         userLocations.first['lat'], userLocations.first['lng'])
@@ -322,6 +324,8 @@ class LiveEarthquakeMonitor {
       return;
     }
 
+    // MULTI-LOCATION: Her konum için ayrı ayrı kontrol et ve bildirim gönder
+    // Kullanıcı farklı konumlar için (kardeş, dede, kendisi) ayrı bildirim almak istiyor
     for (final location in userLocations) {
       final distance = Geolocator.distanceBetween(
             location['lat'],
@@ -331,9 +335,11 @@ class LiveEarthquakeMonitor {
           ) /
           1000; // Convert to km
 
+      // Bu konum için kriterlere uyuyor mu?
       if (distance <= criteria.maxDistanceKm) {
         final alert = EarthquakeAlert(
-          id: '${earthquake.latitude}_${earthquake.longitude}_${earthquake.dateTime.millisecondsSinceEpoch}',
+          // Her konum için unique ID (aynı deprem için farklı konumlar = farklı alert)
+          id: '${earthquake.latitude}_${earthquake.longitude}_${earthquake.dateTime.millisecondsSinceEpoch}_${location['name']}',
           earthquake: earthquake,
           distanceFromUserKm: distance,
           nearestLocationName: location['name'],
@@ -347,27 +353,35 @@ class LiveEarthquakeMonitor {
               'M${earthquake.magnitude} deprem ${location['name']} yakınında',
         );
 
+        // Bu konum için bildirim gönder
         await _triggerAlert(alert, criteria);
-        break; // Only alert once per earthquake
+        // break KALDIRILDI - her konum için ayrı bildirim gönderilmeli
       }
     }
   }
 
   /// Trigger alert (notification, sound, vibration)
   /// MODÜLER: NotificationEngine kullanarak merkezi bildirim sistemi ile entegre
+  /// 
+  /// CRITICAL: Duplicate kontrolü alert ID bazlı yapılmalı (her konum için ayrı alert)
+  /// Deprem ID bazlı kontrol yaparsak, sadece ilk konum için bildirim gönderilir!
   Future<void> _triggerAlert(
       EarthquakeAlert alert, AlertCriteria criteria) async {
     try {
-      // Check if already processed (duplicate kontrolü)
+      // CRITICAL FIX: Alert ID bazlı duplicate kontrolü (her konum için ayrı alert)
+      // Deprem ID değil, alert ID kontrol edilmeli çünkü her konum için farklı alert oluşturuluyor
       final isProcessed = await EarthquakeHistoryService.instance
-          .isEarthquakeProcessed(alert.earthquake.id);
+          .isEarthquakeProcessed(alert.id); // alert.id, alert.earthquake.id değil!
       if (isProcessed) {
+        if (kDebugMode) {
+          print('⚠️ LiveEarthquakeMonitor: Alert already processed: ${alert.id}');
+        }
         return; // Already processed - don't send alert again
       }
 
-      // Mark as processed immediately to prevent duplicates
+      // Mark as processed immediately to prevent duplicates (alert ID bazlı)
       await EarthquakeHistoryService.instance
-          .markEarthquakeAsProcessed(alert.earthquake.id);
+          .markEarthquakeAsProcessed(alert.id); // alert.id, alert.earthquake.id değil!
 
       // ERKEN UYARI: Canlı deprem kontrolü
       // LiveEarthquakeMonitor = YENİ KEŞFEDİLMİŞ depremler = Her zaman canlı (3 dakikaya kadar)

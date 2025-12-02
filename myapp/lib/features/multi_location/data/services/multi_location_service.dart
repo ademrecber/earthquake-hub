@@ -6,6 +6,8 @@ import '../../domain/repositories/multi_location_repository.dart';
 import '../../../../core/premium/premium_manager.dart';
 import '../../../../core/premium/feature_gate_service.dart';
 import '../../../earthquake_alert/data/services/alert_subscription_sync_service.dart';
+import '../../../../core/services/service_locator.dart';
+import '../../../group_system/data/services/group_location_service.dart';
 
 class MultiLocationService {
   final MultiLocationRepository _repository;
@@ -119,6 +121,17 @@ class MultiLocationService {
 
   Future<void> deleteLocation(String id) async {
     await _repository.deleteLocation(id);
+
+    // CRITICAL: Konum silindiğinde grup üyelerinden geçersiz konum referanslarını temizle
+    try {
+      // Service locator üzerinden GroupLocationService'i al (opsiyonel - eğer kayıtlıysa)
+      if (sl.isRegistered<GroupLocationService>()) {
+        final groupLocationService = sl<GroupLocationService>();
+        await groupLocationService.cleanupInvalidLocationReferences(id);
+      }
+    } catch (_) {
+      // Grup sistemi modülü yüklenmemiş olabilir - kritik değil
+    }
 
     // CRITICAL: Konum silindiğinde otomatik dataSource kontrolü yap
     // Tüm aktif konumlar TR ise otomatik olarak AFAD'a geç

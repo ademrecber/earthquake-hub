@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
-import '../../../features/earthquake_alert/domain/entities/alert_criteria.dart';
+import '../../../features/earthquake_alert/data/services/alert_criteria_storage.dart';
 import '../../../features/multi_location/data/services/multi_location_service.dart';
 import '../../../core/services/service_locator.dart';
 
@@ -13,8 +13,8 @@ class DistanceCircles {
 
       final activeLocation = locations.first;
 
-      // Mevcut alert criteria'yı al (varsayılan değerler)
-      final alertCriteria = AlertCriteria.defaultCriteria;
+      // Kullanıcının gerçek alert kriterlerini al (tutarlılık için)
+      final alertCriteria = await AlertCriteriaStorage.load();
 
       return {
         Circle(

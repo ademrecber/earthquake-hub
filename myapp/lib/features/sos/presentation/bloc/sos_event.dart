@@ -85,3 +85,16 @@ class UpdateLocation extends SosEvent {
 /// Geçmiş SOS çağrılarını yükle (Premium kullanıcılar için)
 class LoadSosHistory extends SosEvent {}
 
+/// Yakındaki SOS çağrılarını canlı dinle (Realtime stream)
+class WatchNearbySosCalls extends SosEvent {
+  final double latitude;
+  final double longitude;
+  final double radiusKm;
+
+  WatchNearbySosCalls({
+    required this.latitude,
+    required this.longitude,
+    this.radiusKm = 30.0,
+  });
+}
+

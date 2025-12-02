@@ -11,6 +11,7 @@ import '../widgets/group_invite_requests_widget.dart';
 import '../widgets/group_settings_widget.dart';
 import '../utils/group_admin_helper.dart';
 import '../../../multi_location/domain/entities/saved_location.dart';
+import '../../../auth/data/services/platform_auth_service.dart';
 
 /// Modern Group Detail Page - Modern ve çekici grup detay sayfası
 /// PROJECT_PLAN.md: Premium Features - Grup Detay Sayfası
@@ -60,6 +61,20 @@ class _ModernGroupDetailPageState extends State<ModernGroupDetailPage>
     final colorScheme = theme.colorScheme;
 
     return Scaffold(
+      floatingActionButton: BlocBuilder<GroupBloc, GroupState>(
+        builder: (context, state) {
+          if (state is GroupDetailsLoaded) {
+            return FloatingActionButton.extended(
+              onPressed: () => _showStatusUpdateSheet(context, state.group),
+              icon: const Icon(Icons.health_and_safety),
+              label: const Text('Durumumu Güncelle'),
+              backgroundColor: colorScheme.primary,
+              foregroundColor: colorScheme.onPrimary,
+            );
+          }
+          return const SizedBox.shrink();
+        },
+      ),
       body: BlocBuilder<GroupBloc, GroupState>(
         builder: (context, state) {
           if (state is GroupLoading) {
@@ -400,6 +415,113 @@ class _ModernGroupDetailPageState extends State<ModernGroupDetailPage>
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  void _showStatusUpdateSheet(BuildContext context, FamilyGroup group) {
+    // Parent context'ten GroupBloc'u al
+    final groupBloc = context.read<GroupBloc>();
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (modalContext) => Container(
+        decoration: BoxDecoration(
+          color: Theme.of(modalContext).colorScheme.surface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Durumunu Güncelle',
+              style: Theme.of(modalContext).textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+            ),
+            const SizedBox(height: 24),
+            _buildStatusOption(
+              modalContext,
+              groupBloc,
+              group,
+              SafetyStatus.safe,
+              'Güvendeyim',
+              Icons.check_circle,
+              Colors.green,
+            ),
+            const SizedBox(height: 12),
+            _buildStatusOption(
+              modalContext,
+              groupBloc,
+              group,
+              SafetyStatus.needHelp,
+              'Yardım Lazım',
+              Icons.warning,
+              Colors.red,
+            ),
+            const SizedBox(height: 12),
+            _buildStatusOption(
+              modalContext,
+              groupBloc,
+              group,
+              SafetyStatus.unknown,
+              'Durumum Belirsiz',
+              Icons.help,
+              Colors.grey,
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatusOption(
+    BuildContext context,
+    GroupBloc bloc,
+    FamilyGroup group,
+    SafetyStatus status,
+    String label,
+    IconData icon,
+    Color color,
+  ) {
+    return SizedBox(
+      width: double.infinity,
+      child: ElevatedButton.icon(
+        onPressed: () {
+          final userId = PlatformAuthService.userId;
+          if (userId == null) return;
+
+          final member = group.members.firstWhere(
+            (m) => m.id == userId,
+            orElse: () => GroupMember(
+              id: userId,
+              name: 'Ben',
+              isActive: true,
+              role: MemberRole.member,
+              safetyStatus: SafetyStatus.unknown,
+            ),
+          );
+
+          bloc.add(
+            ReportSafetyStatus(
+              groupId: group.id,
+              memberId: userId,
+              memberName: member.name,
+              status: status,
+            ),
+          );
+          Navigator.pop(context);
+        },
+        icon: Icon(icon),
+        label: Text(label),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: color,
+          foregroundColor: Colors.white,
+          padding: const EdgeInsets.symmetric(vertical: 16),
         ),
       ),
     );

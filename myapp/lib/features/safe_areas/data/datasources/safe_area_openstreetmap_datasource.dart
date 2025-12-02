@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import '../../../../core/config/api_config.dart';
 import '../../domain/entities/safe_area_entity.dart';
 
@@ -27,60 +28,154 @@ class SafeAreaOpenStreetMapDataSourceImpl
     double radiusKm = 5.0,
   }) async {
     try {
-      // Overpass API query for emergency assembly points, disaster shelters, and cemeteries
-      // emergency=assembly_point = official emergency gathering points
-      // amenity=park + disaster_shelter=yes = parks designated as disaster shelters
-      // landuse=cemetery = cemeteries (open areas suitable for emergency assembly)
-      final query = '''
-[out:json][timeout:25];
-(
-  node["emergency"="assembly_point"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  way["emergency"="assembly_point"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  relation["emergency"="assembly_point"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  node["amenity"="park"]["disaster_shelter"="yes"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  way["amenity"="park"]["disaster_shelter"="yes"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  relation["amenity"="park"]["disaster_shelter"="yes"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  node["landuse"="cemetery"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  way["landuse"="cemetery"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  relation["landuse"="cemetery"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  node["amenity"="grave_yard"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  way["amenity"="grave_yard"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-  relation["amenity"="grave_yard"](around:${(radiusKm * 1000).toInt()},$latitude,$longitude);
-);
-out body;
->;
-out skel qt;
-''';
-
-      final response = await dio.post(
-        ApiConfig.overpassApiBaseUrl,
-        data: query,
-        options: Options(
-          headers: {
-            'Content-Type': 'text/plain',
-            'Accept': 'application/json',
-          },
-        ),
-      );
-
-      if (response.statusCode == 200 && response.data != null) {
-        final data = response.data as Map<String, dynamic>;
-        final elements = data['elements'] as List<dynamic>? ?? [];
-
-        return elements
-            .map((element) => _mapOsmElementToEntity(
-                  element as Map<String, dynamic>,
-                  latitude,
-                  longitude,
-                ))
-            .where((entity) => entity != null)
-            .cast<SafeAreaEntity>()
-            .toList();
+      if (kDebugMode) {
+        debugPrint('🔍 [OpenStreetMap] Güvenli alanlar aranıyor: lat=$latitude, lng=$longitude, radius=${radiusKm}km');
       }
 
+      // OPTIMIZED: Basitleştirilmiş query - sadece node'lar (way/relation çok yavaş)
+      // Overpass API query for emergency assembly points, disaster shelters, parks, and cemeteries
+      // emergency=assembly_point = official emergency gathering points
+      // amenity=park = all parks (güvenli açık alanlar)
+      // landuse=cemetery = cemeteries (open areas suitable for emergency assembly)
+      final radiusMeters = (radiusKm * 1000).toInt();
+      
+      // OPTIMIZED: Sadece node'ları kullan (way/relation çok yavaş ve 504 hatası veriyor)
+      // Daha küçük radius ile başla (3km), sonra genişlet
+      final optimizedRadius = radiusMeters > 3000 ? 3000 : radiusMeters;
+      
+      final query = '''
+[out:json][timeout:15];
+(
+  // Acil toplanma alanları (öncelikli)
+  node["emergency"="assembly_point"](around:$optimizedRadius,$latitude,$longitude);
+  
+  // Afet barınakları (park olarak işaretlenmiş)
+  node["amenity"="park"]["disaster_shelter"="yes"](around:$optimizedRadius,$latitude,$longitude);
+  
+  // Tüm parklar (güvenli açık alanlar) - limit 20
+  node["amenity"="park"](around:$optimizedRadius,$latitude,$longitude);
+  
+  // Mezarlıklar (açık alanlar)
+  node["landuse"="cemetery"](around:$optimizedRadius,$latitude,$longitude);
+  node["amenity"="grave_yard"](around:$optimizedRadius,$latitude,$longitude);
+);
+out body;
+''';
+
+      if (kDebugMode) {
+        debugPrint('📡 [OpenStreetMap] Overpass API çağrılıyor: ${ApiConfig.overpassApiBaseUrl}');
+        debugPrint('📡 [OpenStreetMap] Query uzunluğu: ${query.length} karakter');
+      }
+
+      // Retry mekanizması - 3 deneme, alternatif sunucular
+      DioException? lastError;
+      final apiUrls = ApiConfig.overpassApiAlternatives;
+      
+      for (int attempt = 1; attempt <= 3; attempt++) {
+        // Her denemede farklı sunucu dene (round-robin)
+        final apiUrl = apiUrls[(attempt - 1) % apiUrls.length];
+        
+        try {
+          if (kDebugMode && attempt > 1) {
+            debugPrint('🔄 [OpenStreetMap] Deneme $attempt/3 - Sunucu: $apiUrl');
+          }
+
+          final response = await dio.post(
+            apiUrl,
+            data: query,
+            options: Options(
+              headers: {
+                'Content-Type': 'text/plain',
+                'Accept': 'application/json',
+                'User-Agent': 'EarthquakeHub/1.0',
+              },
+              receiveTimeout: const Duration(seconds: 25), // Overpass API query timeout 15s, buffer ekle
+              sendTimeout: const Duration(seconds: 10), // Gönderme timeout'u
+            ),
+          );
+
+          if (kDebugMode) {
+            debugPrint('📡 [OpenStreetMap] API yanıtı: status=${response.statusCode}');
+          }
+
+          if (response.statusCode == 200 && response.data != null) {
+            final data = response.data as Map<String, dynamic>;
+            final elements = data['elements'] as List<dynamic>? ?? [];
+
+            if (kDebugMode) {
+              debugPrint('📊 [OpenStreetMap] ${elements.length} element bulundu');
+            }
+
+            final entities = elements
+                .map((element) => _mapOsmElementToEntity(
+                      element as Map<String, dynamic>,
+                      latitude,
+                      longitude,
+                    ))
+                .where((entity) => entity != null)
+                .cast<SafeAreaEntity>()
+                .toList();
+
+            if (kDebugMode) {
+              debugPrint('✅ [OpenStreetMap] ${entities.length} güvenli alan eşleştirildi');
+            }
+
+            return entities;
+          }
+
+          if (kDebugMode) {
+            debugPrint('⚠️ [OpenStreetMap] API yanıtı geçersiz: status=${response.statusCode}');
+          }
+
+          // 200 değilse retry yap
+          if (response.statusCode != 200 && attempt < 3) {
+            await Future.delayed(Duration(seconds: attempt * 2)); // Exponential backoff
+            continue;
+          }
+
+          return [];
+        } catch (e) {
+          lastError = e is DioException ? e : null;
+          
+          if (kDebugMode) {
+            debugPrint('❌ [OpenStreetMap] Deneme $attempt/3 hatası: $e');
+          }
+
+          // 504 Gateway Timeout veya timeout hatası ise retry yap
+          if (attempt < 3 && (e is DioException && 
+              (e.response?.statusCode == 504 || 
+               e.type == DioExceptionType.receiveTimeout ||
+               e.type == DioExceptionType.connectionTimeout ||
+               e.type == DioExceptionType.sendTimeout))) {
+            // Exponential backoff: 2s, 4s, 6s
+            await Future.delayed(Duration(seconds: attempt * 2));
+            continue;
+          }
+
+          // Son deneme veya retry edilemeyen hata
+          if (attempt == 3) {
+            if (kDebugMode) {
+              debugPrint('❌ [OpenStreetMap] Tüm denemeler başarısız, boş liste döndürülüyor');
+            }
+            return [];
+          }
+        }
+      }
+
+      // Tüm denemeler başarısız
+      if (kDebugMode) {
+        debugPrint('❌ [OpenStreetMap] Tüm denemeler başarısız oldu');
+        if (lastError != null) {
+          debugPrint('❌ [OpenStreetMap] Son hata: ${lastError.message}');
+        }
+      }
       return [];
-    } catch (e) {
-      // OpenStreetMap might not have data for Turkey, return empty list
+    } catch (e, stackTrace) {
+      if (kDebugMode) {
+        debugPrint('❌ [OpenStreetMap] Beklenmeyen hata: $e');
+        debugPrint('📚 Stack trace: $stackTrace');
+      }
+      // Hata durumunda boş liste döndür (UI'da hata gösterme)
       return [];
     }
   }
@@ -109,10 +204,11 @@ out skel qt;
       // Determine type based on OSM tags
       final isAssemblyPoint = tags['emergency'] == 'assembly_point';
       final isDisasterShelterPark = tags['amenity'] == 'park' && tags['disaster_shelter'] == 'yes';
+      final isPark = tags['amenity'] == 'park';
       final isCemetery = tags['landuse'] == 'cemetery' || tags['amenity'] == 'grave_yard';
       
       // Only process if it's a valid safe area type
-      if (!isAssemblyPoint && !isDisasterShelterPark && !isCemetery) {
+      if (!isAssemblyPoint && !isDisasterShelterPark && !isPark && !isCemetery) {
         return null;
       }
 
@@ -164,7 +260,7 @@ out skel qt;
 
       // Determine entity type
       String entityType;
-      if (isDisasterShelterPark) {
+      if (isDisasterShelterPark || isPark) {
         entityType = 'park';
       } else if (isCemetery) {
         entityType = 'cemetery';

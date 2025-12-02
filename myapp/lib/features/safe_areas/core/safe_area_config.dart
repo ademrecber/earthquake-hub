@@ -11,9 +11,10 @@ class SafeAreaConfig {
   /// OpenStreetMap Provider aktif mi? (Varsayılan: true - ücretsiz)
   static bool get useOpenStreetMap => true;
 
-  /// Google Places Provider aktif mi? (Varsayılan: false - ücretli)
-  /// İleride gerekirse true yapabilirsiniz
-  static bool get useGooglePlaces => false;
+  /// Google Places Provider aktif mi? (Varsayılan: true - ücretli)
+  /// Yakın yerler için Google Places API kullanılır
+  /// NOT: API key .env dosyasına eklenmeli: GOOGLE_PLACES_API_KEY=your_key
+  static bool get useGooglePlaces => true; // Yakın yerler için aktif
 
   /// Provider'ları debug için listele
   static List<String> get activeProviders {

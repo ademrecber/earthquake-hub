@@ -45,9 +45,9 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
-	<!-- Google Maps API Key -->
+	<!-- Google Maps API Key (güvenli - AppDelegate'te environment variable kontrol ediliyor) -->
 	<key>GMSApiKey</key>
-	<string>AIzaSyB7VuMyqhrF9wSHbBnJTvViSFyASJQ-asw</string>
+	<string>AIzaSyCxiW5KlTFY4LOA6wv4q2dESKn7yUzusPM</string>
 	<!-- Location permissions -->
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>This app needs location access to show nearby earthquakes.</string>

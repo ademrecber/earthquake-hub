@@ -93,7 +93,8 @@ dependencies:
   flutter_dotenv: ^5.1.0     # Environment variables (.env dosyası)
   
   # 🚨 REAL-TIME SYSTEM (Deprem Ağı gibi)
-  web_socket_channel: ^3.0.3  # WebSocket bağlantısı
+  web_socket_channel: ^3.0.3  # WebSocket bağlantısı (EMSC için)
+  socket_io_client: ^2.0.3    # Socket.IO client (AWS EC2 server için - TURBO MODE)
   connectivity_plus: ^7.0.0   # Network durumu
   device_info_plus: ^11.3.0    # Cihaz bilgileri
   package_info_plus: ^9.0.0   # Uygulama bilgileri

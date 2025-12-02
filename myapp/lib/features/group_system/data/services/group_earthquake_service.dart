@@ -9,7 +9,6 @@ import '../../../earthquake/data/datasources/earthquake_remote_datasource.dart';
 import '../../../../core/premium/premium_manager.dart';
 import '../../../../core/services/service_locator.dart';
 import '../../../auth/data/services/platform_auth_service.dart';
-import 'package:dio/dio.dart';
 
 /// Group Earthquake Service - Grup deprem bildirimi sistemi
 /// PROJECT_PLAN.md: Premium Features - Grup Sistemi Deprem Entegrasyonu
@@ -43,8 +42,8 @@ class GroupEarthquakeService {
       final groups = await repository.getUserGroups(userId);
       if (groups.isEmpty) return;
 
-      // Son depremleri al
-      final dataSource = EarthquakeRemoteDataSourceImpl(dio: Dio());
+      // Son depremleri al (Service locator üzerinden)
+      final dataSource = sl<EarthquakeRemoteDataSource>();
       final earthquakes = await dataSource.getEarthquakes();
 
       for (final group in groups) {
